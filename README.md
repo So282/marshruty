@@ -73,7 +73,7 @@ python -m uvicorn app.main:app --reload --port 8000
 ```
 
 ```powershell
-# 2. Frontend (во втором терминале)
+# 2. Frontend — во втором терминале, из корня репозитория (там, где package.json)
 npm install
 npm run dev            # http://127.0.0.1:5173, /api проксируется на :8000
 ```
