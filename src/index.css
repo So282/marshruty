@@ -1,5 +1,4 @@
 @import url("https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,500;9..144,600;9..144,700;9..144,800;9..144,900&family=Inter+Tight:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap");
-@import "tailwindcss";
 
 :root {
   --paper: #EFE7DA;
@@ -626,6 +625,20 @@ button { cursor: pointer; }
 .user-active, .user-blocked { display: inline-flex; width: fit-content; align-items: center; gap: 6px; padding: 6px 10px; color: var(--paper); background: var(--pine); border-radius: 0; font-family: "JetBrains Mono", monospace; font-size: 8px; letter-spacing: .18em; text-transform: uppercase; }
 .user-blocked { background: var(--terra); }
 .more-button { padding: 6px; color: var(--ink-3); background: transparent; border: 0; letter-spacing: .16em; }
+.table-filter, .modal-select { height: 38px; padding: 0 34px 0 14px; color: var(--ink); background: transparent; border: 1px solid var(--ink); border-radius: 0; font-family: "JetBrains Mono", monospace; font-size: 9px; letter-spacing: .15em; text-transform: uppercase; }
+.table-empty { grid-column: 1 / -1; padding: 28px 44px; margin: 0; color: var(--ink-3); font-family: "JetBrains Mono", monospace; font-size: 10px; letter-spacing: .12em; }
+.inline-message { padding: 10px 14px; margin: 0 0 16px; color: var(--ink); background: rgba(184,146,74,.12); border-left: 2px solid var(--gold); font-size: 12px; }
+.user-actions { position: relative; }
+.user-menu { position: absolute; z-index: 12; top: 32px; right: 0; min-width: 160px; background: var(--paper); border: 1px solid var(--ink); box-shadow: 0 12px 30px rgba(25,23,20,.12); }
+.user-menu button { width: 100%; padding: 12px 14px; color: var(--ink); background: transparent; border: 0; font-family: "JetBrains Mono", monospace; font-size: 9px; letter-spacing: .12em; text-align: left; text-transform: uppercase; }
+.user-menu button:hover { color: var(--paper); background: var(--terra); }
+.modal-backdrop { position: fixed; z-index: 50; inset: 0; display: grid; padding: 24px; place-items: center; background: rgba(25,23,20,.58); }
+.admin-modal { width: min(520px, 100%); max-height: calc(100vh - 48px); overflow: auto; padding: 34px; color: var(--ink); background: var(--paper); border: 1px solid var(--ink); box-shadow: 0 24px 80px rgba(0,0,0,.28); }
+.modal-heading { display: flex; align-items: flex-start; justify-content: space-between; margin-bottom: 28px; }
+.modal-heading h2 { margin: 6px 0 0; font-family: "Fraunces", serif; font-size: 30px; font-weight: 500; }
+.modal-heading > button { padding: 0 6px; color: var(--ink); background: transparent; border: 0; font-size: 28px; line-height: 1; }
+.modal-select { width: 100%; height: 48px; }
+.profile-bio-input { width: 100%; min-height: 100px; padding: 12px 0; color: var(--ink); background: transparent; border: 0; border-bottom: 1px solid var(--ink); outline: 0; font-family: "Fraunces", serif; font-size: 15px; line-height: 1.5; resize: vertical; }
 .toast { position: fixed; z-index: 30; right: 32px; bottom: 32px; display: flex; align-items: center; gap: 12px; padding: 16px 20px; color: var(--paper); background: var(--ink); border-radius: 0; font-family: "JetBrains Mono", monospace; font-size: 10px; letter-spacing: .18em; text-transform: uppercase; animation: toast-in .4s var(--ease); }
 @keyframes toast-in { from { opacity: 0; transform: translateY(20px) scale(.95); } }
 
