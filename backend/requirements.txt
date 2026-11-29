@@ -7,7 +7,7 @@ email-validator==2.4.0
 SQLAlchemy[asyncio]==2.1.9
 # SQLite is the zero-infrastructure default; PostgreSQL is used in production.
 aiosqlite==0.22.1
-asyncpg==0.30.0
+asyncpg==0.32.0
 alembic==1.20.1
 redis==8.2.0
 PyJWT==2.15.1
