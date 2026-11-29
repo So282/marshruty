@@ -23,6 +23,14 @@ class PlaceOut(BaseModel):
     lat: float
     lng: float
     address: str = ""
+    city: str = ""
+    rating_avg: float = 0.0
+    reviews_count: int = 0
+
+
+class PlaceDetail(PlaceOut):
+    external_id: str = ""
+    source: str = "osm"
 
 
 class NearbyPlacesResponse(BaseModel):

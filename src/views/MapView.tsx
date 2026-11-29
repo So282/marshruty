@@ -2,13 +2,19 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   isApiError,
   listRoutes,
+  reverseGeocode,
+  searchCities,
   suggestRoute,
+  type GeoPlace,
+  type PlaceDetail,
   type Route,
   type SuggestResponse,
   type User,
 } from "../api";
 import { Icon } from "../components/Icons";
-import { formatDistance, formatDuration, pluralize } from "../lib/format";
+import { PlacePanel } from "../components/PlacePanel";
+import { Stars } from "../components/Stars";
+import { formatDistance, formatDuration, formatRating, pluralize } from "../lib/format";
 import RouteMap from "../map/RouteMap";
 
 export type DraftRoute = {
@@ -18,12 +24,18 @@ export type DraftRoute = {
 };
 
 type Mood = "calm" | "explore" | "food" | "nature";
+type StartPoint = { lat: number; lng: number; label: string };
 
-const MOODS: { id: Mood; label: string; icon: "park" | "landmark" | "coffee" | "compass" }[] = [
-  { id: "calm", label: "Спокойно", icon: "park" },
-  { id: "explore", label: "Познавательно", icon: "landmark" },
-  { id: "food", label: "Вкусно", icon: "coffee" },
-  { id: "nature", label: "На природу", icon: "compass" },
+const MOODS: {
+  id: Mood;
+  label: string;
+  icon: "park" | "landmark" | "coffee" | "compass";
+  hint: string;
+}[] = [
+  { id: "calm", label: "Спокойно", icon: "park", hint: "парки и тихие места + кафе" },
+  { id: "explore", label: "Познавательно", icon: "landmark", hint: "музеи и история + кафе" },
+  { id: "food", label: "Вкусно", icon: "coffee", hint: "кафе и красивая прогулка между ними" },
+  { id: "nature", label: "На природу", icon: "compass", hint: "зелень и виды + перекус" },
 ];
 
 const DURATIONS = [
@@ -32,6 +44,8 @@ const DURATIONS = [
   { minutes: 90, label: "1,5 часа" },
   { minutes: 120, label: "2+ часа" },
 ];
+
+const DEFAULT_CENTER: [number, number] = [55.7558, 37.6173];
 
 export function MapView({
   user,
@@ -60,34 +74,85 @@ export function MapView({
   const [suggestion, setSuggestion] = useState<SuggestResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const [picked, setPicked] = useState<StartPoint | null>(null);
+  const [focus, setFocus] = useState<[number, number] | null>(null);
+  const [placeId, setPlaceId] = useState<number | null>(null);
+
   const [query, setQuery] = useState("");
-  const [results, setResults] = useState<Route[]>([]);
+  const [geoResults, setGeoResults] = useState<GeoPlace[]>([]);
+  const [routeResults, setRouteResults] = useState<Route[]>([]);
   const [searching, setSearching] = useState(false);
   const searchTimer = useRef<number | null>(null);
 
-  const center: [number, number] = location ? [location.lat, location.lng] : [55.7558, 37.6173];
+  const start = picked ?? location;
+  const center: [number, number] = start ? [start.lat, start.lng] : DEFAULT_CENTER;
 
+  // --- search: places (geocoder) + routes --------------------------------
   useEffect(() => {
-    if (query.trim().length < 2) {
-      setResults([]);
+    const term = query.trim();
+    if (term.length < 2) {
+      setGeoResults([]);
+      setRouteResults([]);
       setSearching(false);
       return;
     }
     setSearching(true);
     if (searchTimer.current) window.clearTimeout(searchTimer.current);
     searchTimer.current = window.setTimeout(() => {
-      listRoutes({ search: query.trim(), limit: 5 })
-        .then((page) => setResults(page.items))
-        .catch(() => setResults([]))
+      Promise.all([
+        searchCities(term).catch(() => ({ items: [] as GeoPlace[] })),
+        listRoutes({ search: term, limit: 4 }).catch(() => ({ items: [] as Route[] })),
+      ])
+        .then(([places, routes]) => {
+          setGeoResults(places.items);
+          setRouteResults(routes.items);
+        })
         .finally(() => setSearching(false));
-    }, 350);
+    }, 400);
     return () => {
       if (searchTimer.current) window.clearTimeout(searchTimer.current);
     };
   }, [query]);
 
+  const pickFromMap = useCallback(
+    async (lat: number, lng: number) => {
+      setPicked({ lat, lng, label: "Точка на карте" });
+      setSuggestion(null);
+      setError("");
+      try {
+        const place = await reverseGeocode(lat, lng);
+        if (place && place.display_name) {
+          setPicked((current) =>
+            current && Math.abs(current.lat - lat) < 1e-9 && Math.abs(current.lng - lng) < 1e-9
+              ? { ...current, label: place.display_name }
+              : current,
+          );
+        }
+      } catch {
+        /* label is a nice-to-have */
+      }
+    },
+    [],
+  );
+
+  function chooseGeoPlace(place: GeoPlace) {
+    setPicked({ lat: place.lat, lng: place.lng, label: place.display_name || place.city });
+    setFocus([place.lat, place.lng]);
+    setSuggestion(null);
+    setQuery("");
+    setGeoResults([]);
+    setRouteResults([]);
+  }
+
+  function useMyLocation() {
+    setPicked(null);
+    setSuggestion(null);
+    if (location) setFocus([location.lat, location.lng]);
+    onLocate();
+  }
+
   const build = useCallback(async () => {
-    if (!location) {
+    if (!start) {
       onLocate();
       return;
     }
@@ -95,8 +160,8 @@ export function MapView({
     setError("");
     try {
       const result = await suggestRoute({
-        lat: location.lat,
-        lng: location.lng,
+        lat: start.lat,
+        lng: start.lng,
         radius: radiusKm * 1000,
         duration_min: duration,
         mood,
@@ -114,7 +179,7 @@ export function MapView({
     } finally {
       setLoading(false);
     }
-  }, [location, radiusKm, duration, mood, onLocate, onToast]);
+  }, [start, radiusKm, duration, mood, onLocate, onToast]);
 
   function reset() {
     setSuggestion(null);
@@ -138,6 +203,13 @@ export function MapView({
     [suggestion],
   );
 
+  function openStop(index: number) {
+    const stop = suggestion?.stops[index];
+    if (!stop) return;
+    setFocus([stop.lat, stop.lng]);
+    if (stop.place_id) setPlaceId(stop.place_id);
+  }
+
   function saveAsRoute() {
     if (!suggestion || suggestion.stops.length === 0) return;
     const first = suggestion.stops[0];
@@ -153,6 +225,17 @@ export function MapView({
       })),
     });
   }
+
+  function usePlaceAsStart(place: PlaceDetail) {
+    setPicked({ lat: place.lat, lng: place.lng, label: place.name });
+    setFocus([place.lat, place.lng]);
+    setPlaceId(null);
+    setSuggestion(null);
+    onToast(`Старт маршрута: ${place.name}`);
+  }
+
+  const hasSearch = query.trim().length >= 2;
+  const searchEmpty = hasSearch && !searching && geoResults.length === 0 && routeResults.length === 0;
 
   return (
     <div className="journal-body">
@@ -179,13 +262,21 @@ export function MapView({
       <section className="journal-map">
         <div className="journal-map__top">
           <span>Карта · {city || "ваш город"}</span>
-          <span>{location ? `${radiusKm} км радиус` : "включите геолокацию"}</span>
+          <span>{start ? `${radiusKm} км радиус` : "выберите точку на карте"}</span>
         </div>
         <div className="map-frame">
           <RouteMap
             center={center}
-            radiusMeters={location ? radiusKm * 1000 : null}
+            focus={focus}
+            onMapClick={(lat, lng) => void pickFromMap(lat, lng)}
+            onStopClick={(stop) => {
+              setFocus([stop.lat, stop.lng]);
+              const index = stops.findIndex((item) => item.label === stop.label);
+              if (index >= 0) openStop(index);
+            }}
+            radiusMeters={start ? radiusKm * 1000 : null}
             route={line}
+            selectedPoint={picked ? [picked.lat, picked.lng] : null}
             stops={stops}
             userLocation={location ? [location.lat, location.lng] : null}
             zoom={14}
@@ -195,9 +286,9 @@ export function MapView({
             <div className="map-search-float__input">
               <Icon name="search" size={15} />
               <input
-                aria-label="Поиск маршрута"
+                aria-label="Найти место или маршрут"
                 onChange={(event) => setQuery(event.target.value)}
-                placeholder="Найти маршрут по названию"
+                placeholder="Найти место, адрес или маршрут"
                 value={query}
               />
               {query && (
@@ -206,39 +297,53 @@ export function MapView({
                 </button>
               )}
             </div>
-            {query.trim().length >= 2 && (
+            {hasSearch && (
               <div className="route-search__results">
                 <div className="search-results__heading">
-                  <span>{searching ? "Ищем…" : "Результаты"}</span>
-                  <strong>{results.length}</strong>
+                  <span>{searching ? "Ищем…" : "Откуда начать маршрут"}</span>
+                  <strong>{geoResults.length + routeResults.length}</strong>
                 </div>
-                {results.length > 0 ? (
-                  results.map((route) => (
-                    <button
-                      key={route.id}
-                      onClick={() => {
-                        onOpenRoute(route.id);
-                        setQuery("");
-                      }}
-                      type="button"
-                    >
-                      <span className="search-result__map"><Icon name="route" size={15} /></span>
-                      <span>
-                        <strong>{route.name}</strong>
-                        <small>
-                          <Icon name="locate" size={11} />
-                          {route.city || "Россия"} · {formatDuration(route.duration)}
-                        </small>
-                      </span>
-                      <Icon name="arrow" size={15} />
-                    </button>
-                  ))
-                ) : (
+                {geoResults.map((place) => (
+                  <button key={`${place.lat}-${place.lng}`} onClick={() => chooseGeoPlace(place)} type="button">
+                    <span className="search-result__map search-result__map--place">
+                      <Icon name="locate" size={15} />
+                    </span>
+                    <span>
+                      <strong>{place.display_name || place.city}</strong>
+                      <small>
+                        <Icon name="locate" size={11} />
+                        {[place.city, place.region].filter(Boolean).join(", ") || "место"}
+                      </small>
+                    </span>
+                    <Icon name="arrow" size={15} />
+                  </button>
+                ))}
+                {routeResults.map((route) => (
+                  <button
+                    key={`route-${route.id}`}
+                    onClick={() => {
+                      onOpenRoute(route.id);
+                      setQuery("");
+                    }}
+                    type="button"
+                  >
+                    <span className="search-result__map"><Icon name="route" size={15} /></span>
+                    <span>
+                      <strong>{route.name}</strong>
+                      <small>
+                        <Icon name="locate" size={11} />
+                        {route.city || "Россия"} · {formatDuration(route.duration)}
+                      </small>
+                    </span>
+                    <Icon name="arrow" size={15} />
+                  </button>
+                ))}
+                {searchEmpty && (
                   <div className="search-empty">
                     <Icon name="search" size={16} />
                     <span>
                       <strong>Не найдено</strong>
-                      <small>Попробуйте другое название</small>
+                      <small>Попробуйте адрес, район или название</small>
                     </span>
                   </div>
                 )}
@@ -250,12 +355,23 @@ export function MapView({
             aria-label="Определить моё местоположение"
             className="map-locate"
             disabled={locating}
-            onClick={onLocate}
+            onClick={useMyLocation}
             type="button"
           >
             <Icon name="locate" size={16} />
             <span>{locating ? "Ищем…" : location ? "Моё место" : "Где я?"}</span>
           </button>
+
+          {picked && (
+            <div className="map-start-chip">
+              <span>
+                Старт: <strong>{picked.label}</strong>
+              </span>
+              <button aria-label="Вернуться к моему местоположению" onClick={useMyLocation} type="button">
+                <Icon name="close" size={13} />
+              </button>
+            </div>
+          )}
 
           {suggestion && suggestion.stops.length > 0 && (
             <div className="suggestion-card">
@@ -269,16 +385,31 @@ export function MapView({
                 {formatDistance(suggestion.distance)} · {formatDuration(suggestion.duration)}
               </strong>
               <ol className="suggestion-card__list">
-                {suggestion.stops.map((stop) => (
+                {suggestion.stops.map((stop, index) => (
                   <li key={`${stop.order}-${stop.name}`}>
-                    <span>{String(stop.order).padStart(2, "0")}</span>
-                    <div>
-                      <strong>{stop.name}</strong>
-                      <small>
-                        {stop.category_label}
-                        {stop.address ? ` · ${stop.address}` : ""}
-                      </small>
-                    </div>
+                    <button
+                      className="suggestion-stop"
+                      onClick={() => openStop(index)}
+                      title="Показать на карте и открыть отзывы"
+                      type="button"
+                    >
+                      <span>{String(stop.order).padStart(2, "0")}</span>
+                      <div>
+                        <strong>{stop.name}</strong>
+                        <small>
+                          {stop.category_label}
+                          {stop.address ? ` · ${stop.address}` : ""}
+                        </small>
+                        {stop.reviews_count > 0 && (
+                          <small className="suggestion-stop__rating">
+                            <Stars value={stop.rating_avg} size={11} />
+                            {formatRating(stop.rating_avg)} ·{" "}
+                            {pluralize(stop.reviews_count, ["отзыв", "отзыва", "отзывов"])}
+                          </small>
+                        )}
+                      </div>
+                      <Icon name="eye" size={14} />
+                    </button>
                   </li>
                 ))}
               </ol>
@@ -310,6 +441,28 @@ export function MapView({
         <div className="journal-notes__rule" />
 
         <div className="notes-block">
+          <span className="notes-block__label">Откуда начнём</span>
+          <div className="start-point">
+            <strong>{picked ? picked.label : location ? "Моё местоположение" : "Точка не выбрана"}</strong>
+            <small>
+              {picked
+                ? "выбранная точка на карте"
+                : location
+                  ? "геолокация включена"
+                  : "нажмите на карту или найдите место"}
+            </small>
+          </div>
+          <div className="start-point__actions">
+            <button onClick={useMyLocation} type="button">
+              <Icon name="locate" size={13} /> Моё место
+            </button>
+            <button onClick={() => onToast("Нажмите на карту или найдите место в поиске")} type="button">
+              <Icon name="map" size={13} /> Точка на карте
+            </button>
+          </div>
+        </div>
+
+        <div className="notes-block">
           <span className="notes-block__label">Настроение</span>
           <div className="notes-list">
             {MOODS.map((item) => (
@@ -327,6 +480,7 @@ export function MapView({
               </button>
             ))}
           </div>
+          <p className="notes-hint">{MOODS.find((item) => item.id === mood)?.hint}</p>
         </div>
 
         <div className="notes-block">
@@ -353,7 +507,7 @@ export function MapView({
           <span className="notes-block__label">Радиус поиска</span>
           <div className="radius-readout">
             <strong>{radiusKm} км</strong>
-            <span>от вас</span>
+            <span>от старта</span>
           </div>
           <input
             aria-label="Радиус поиска"
@@ -402,9 +556,9 @@ export function MapView({
           {loading ? "Ищем места…" : suggestion ? "Сохранить маршрут" : "Построить маршрут"}
           <Icon name={suggestion ? "check" : "arrow"} size={16} />
         </button>
-        {!location && (
-          <button className="build-cta build-cta--ghost" onClick={onLocate} type="button">
-            <Icon name="locate" size={15} /> Разрешить геолокацию
+        {!start && (
+          <button className="build-cta build-cta--ghost" onClick={useMyLocation} type="button">
+            <Icon name="locate" size={15} /> Определить местоположение
           </button>
         )}
         {suggestion && suggestion.stops.length > 0 && (
@@ -415,12 +569,26 @@ export function MapView({
             {formatDistance(suggestion.distance)}
           </p>
         )}
+        {suggestion && suggestion.message && (
+          <p className="notes-warning">{suggestion.message}</p>
+        )}
         {suggestion && suggestion.fallback && (
           <p className="notes-warning">
             Маршрут проложен по прямой: сервис пешеходных дорог недоступен.
           </p>
         )}
       </aside>
+
+      {placeId !== null && (
+        <PlacePanel
+          onClose={() => setPlaceId(null)}
+          onRequireAuth={() => onToast("Войдите, чтобы оставить отзыв")}
+          onToast={onToast}
+          onUseAsStart={usePlaceAsStart}
+          placeId={placeId}
+          user={user}
+        />
+      )}
     </div>
   );
 }

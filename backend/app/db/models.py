@@ -201,6 +201,35 @@ class Place(Base):
     lng: Mapped[float] = mapped_column(Float, nullable=False)
     address: Mapped[str] = mapped_column(String(255), nullable=False, server_default="")
     city: Mapped[str] = mapped_column(String(120), nullable=False, server_default="")
+    rating_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    rating_sum: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class PlaceReview(Base):
+    """One review per user per place; rating 1..5 plus an optional comment."""
+
+    __tablename__ = "place_reviews"
+    __mapper_args__ = {"eager_defaults": True}
+    __table_args__ = (
+        CheckConstraint("rating >= 1 AND rating <= 5", name="rating_range"),
+        UniqueConstraint("user_id", "place_id", name="uq_place_reviews_user_place"),
+        Index("idx_place_reviews_place", "place_id", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    place_id: Mapped[int] = mapped_column(
+        ForeignKey("places.id", ondelete="CASCADE"), nullable=False
+    )
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    rating: Mapped[int] = mapped_column(Integer, nullable=False)
+    review_text: Mapped[str] = mapped_column("text", Text, nullable=False, server_default="")
+    is_hidden: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

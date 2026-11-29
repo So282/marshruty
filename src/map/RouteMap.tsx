@@ -18,6 +18,10 @@ export type RouteMapProps = {
   route?: [number, number][] | null;
   stops?: MapStop[];
   userLocation?: [number, number] | null;
+  /** A point the user picked on the map (route starts here). */
+  selectedPoint?: [number, number] | null;
+  /** Fly the map to this point whenever it changes. */
+  focus?: [number, number] | null;
   radiusMeters?: number | null;
   interactive?: boolean;
   onMapClick?: (lat: number, lng: number) => void;
@@ -56,6 +60,8 @@ export default function RouteMap({
   route = null,
   stops = [],
   userLocation = null,
+  selectedPoint = null,
+  focus = null,
   radiusMeters = null,
   interactive = true,
   onMapClick,
@@ -71,6 +77,7 @@ export default function RouteMap({
   const stopsLayerRef = useRef<L.LayerGroup | null>(null);
   const radiusRef = useRef<L.Circle | null>(null);
   const userRef = useRef<L.Marker | null>(null);
+  const selectedRef = useRef<L.Marker | null>(null);
   const clickRef = useRef(onMapClick);
   const stopClickRef = useRef(onStopClick);
 
@@ -143,6 +150,7 @@ export default function RouteMap({
       stopsLayerRef.current = null;
       radiusRef.current = null;
       userRef.current = null;
+      selectedRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -282,6 +290,35 @@ export default function RouteMap({
       interactive: false,
     }).addTo(map);
   }, [userLocation?.[0], userLocation?.[1], radiusMeters]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // --- point picked on the map --------------------------------------------
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    if (selectedRef.current) {
+      map.removeLayer(selectedRef.current);
+      selectedRef.current = null;
+    }
+    if (!selectedPoint) return;
+    selectedRef.current = L.marker(selectedPoint, {
+      icon: L.divIcon({
+        className: "route-map__marker",
+        html: '<span class="route-map__selected"><span class="route-map__selected-dot"></span></span>',
+        iconSize: [30, 30],
+        iconAnchor: [15, 15],
+      }),
+      keyboard: false,
+      zIndexOffset: 400,
+      interactive: false,
+    }).addTo(map);
+  }, [selectedPoint?.[0], selectedPoint?.[1]]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // --- fly to a point ------------------------------------------------------
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !focus) return;
+    map.flyTo(focus, Math.max(map.getZoom(), 16), { duration: 0.7 });
+  }, [focus?.[0], focus?.[1]]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return <div className={`route-map ${className}`.trim()} ref={containerRef} />;
 }

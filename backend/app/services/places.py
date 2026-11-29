@@ -16,11 +16,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
-from app.core.geo import (
-    METERS_PER_DEG_LAT,
-    haversine_m,
-    order_points_nearest,
-)
+from app.core.geo import METERS_PER_DEG_LAT, haversine_m
 from app.db.models import Place
 from app.services import routes as routes_service
 from app.services.external import CATEGORY_LABELS, POI, ExternalServices
@@ -28,12 +24,31 @@ from app.services.routing import BuiltLeg, RoutingClient, RoutingError
 
 logger = logging.getLogger(__name__)
 
-MOOD_CATEGORIES: dict[str, list[str]] = {
-    "calm": ["nature", "sight", "view"],
-    "explore": ["culture", "history", "sight"],
-    "food": ["food", "sight"],
-    "nature": ["nature", "view"],
+SCENIC_CATEGORIES = ("nature", "view", "sight", "culture", "history")
+FOOD_CATEGORIES = ("food",)
+
+# Every mood mixes walking and food: a route should always have something to see
+# and somewhere to eat when both exist nearby.
+MOOD_SCENIC: dict[str, tuple[str, ...]] = {
+    "calm": ("nature", "view", "sight"),
+    "explore": ("culture", "history", "sight"),
+    "food": ("sight", "nature", "view"),
+    "nature": ("nature", "view"),
 }
+
+# Slot plans: "scenic" = a walk/landmark stop, "food" = café/restaurant stop.
+MOOD_PLANS: dict[str, list[str]] = {
+    "calm": ["scenic", "scenic", "food", "scenic", "scenic", "food", "scenic", "scenic"],
+    "explore": ["scenic", "scenic", "food", "scenic", "scenic", "scenic", "food", "scenic"],
+    "food": ["scenic", "food", "scenic", "food", "scenic", "food", "scenic", "food"],
+    "nature": ["scenic", "scenic", "food", "scenic", "scenic", "scenic", "food"],
+}
+
+
+def mood_categories(mood: str) -> list[str]:
+    """All place categories worth fetching for a mood."""
+    scenic = list(MOOD_SCENIC.get(mood, MOOD_SCENIC["calm"]))
+    return list(dict.fromkeys([*scenic, *FOOD_CATEGORIES, "sight"]))
 
 WALKING_METERS_PER_MINUTE = 80  # ~4.8 km/h
 STRAIGHT_LINE_FACTOR = 1.25  # streets are longer than the straight line
@@ -188,30 +203,129 @@ def _select_stops(
     *,
     target_distance_m: float,
     max_points: int,
+    mood: str = "calm",
 ) -> list[Place]:
-    if not places:
-        return []
+    """Pick a balanced walk: scenery stops plus food, alternating along the path."""
     candidates = [p for p in places if p.name]
-    ordered_coords = order_points_nearest(
-        (origin[1], origin[0]), [(p.lng, p.lat) for p in candidates]
-    )
-    position = {(round(p.lng, 6), round(p.lat, 6)): p for p in candidates}
-    chosen: list[Place] = []
-    walked = 0.0
+    if not candidates:
+        return []
+
+    scenic_pref = MOOD_SCENIC.get(mood, MOOD_SCENIC["calm"])
+    scenic = [p for p in candidates if p.category in SCENIC_CATEGORIES]
+    food = [p for p in candidates if p.category in FOOD_CATEGORIES]
+    other = [p for p in candidates if p.category not in SCENIC_CATEGORIES + FOOD_CATEGORIES]
+
+    def sort_for(previous: tuple[float, float], pool: list[Place]) -> list[Place]:
+        def key(place: Place) -> tuple[int, float]:
+            preference = (
+                scenic_pref.index(place.category) if place.category in scenic_pref else len(scenic_pref)
+            )
+            return preference, haversine_m(previous, (place.lng, place.lat))
+
+        return sorted(pool, key=key)
+
+    plan = MOOD_PLANS.get(mood, MOOD_PLANS["calm"])
     previous = (origin[1], origin[0])
-    for coord in ordered_coords:
-        place = position.get((round(coord[0], 6), round(coord[1], 6)))
-        if place is None:
+    budget = target_distance_m * 0.85
+    walked = 0.0
+    chosen: list[Place] = []
+
+    for slot in plan[:max_points]:
+        pool = food if slot == "food" else scenic
+        pick: Place | None = None
+        for candidate in sort_for(previous, pool):
+            step = haversine_m(previous, (candidate.lng, candidate.lat))
+            if not chosen or walked + step <= budget:
+                pick = candidate
+                break
+        if pick is None:
+            for candidate in sort_for(previous, other):
+                step = haversine_m(previous, (candidate.lng, candidate.lat))
+                if not chosen or walked + step <= budget:
+                    pick = candidate
+                    break
+        if pick is None:
             continue
-        step = haversine_m(previous, coord)
-        if chosen and walked + step > target_distance_m * 0.85:
-            break
-        chosen.append(place)
-        walked += step
-        previous = coord
+        pool.remove(pick)
+        walked += haversine_m(previous, (pick.lng, pick.lat))
+        previous = (pick.lng, pick.lat)
+        chosen.append(pick)
         if len(chosen) >= max_points:
             break
+
+    chosen = _repair_balance(chosen, scenic, food, scenic_pref, origin)
+    return _scenic_first(chosen)
+
+
+def _is_scenic(place: Place, scenic_pref: Sequence[str]) -> bool:
+    return place.category in scenic_pref or (
+        place.category in SCENIC_CATEGORIES and place.category not in FOOD_CATEGORIES
+    )
+
+
+def _repair_balance(
+    chosen: list[Place],
+    scenic_left: list[Place],
+    food_left: list[Place],
+    scenic_pref: Sequence[str],
+    origin: tuple[float, float],
+) -> list[Place]:
+    """Guarantee at least one place to see and one place to eat when available."""
+    if not chosen:
+        return chosen
+    has_scenic = any(_is_scenic(p, scenic_pref) for p in chosen)
+    has_food = any(p.category in FOOD_CATEGORIES for p in chosen)
+    if not has_scenic and scenic_left:
+        nearest = min(scenic_left, key=lambda p: haversine_m((origin[1], origin[0]), (p.lng, p.lat)))
+        if len(chosen) >= 3:
+            chosen[-1] = nearest
+        else:
+            chosen.append(nearest)
+        has_scenic = True
+    if not has_food and food_left:
+        nearest = min(food_left, key=lambda p: haversine_m((origin[1], origin[0]), (p.lng, p.lat)))
+        if len(chosen) >= 3:
+            for index in range(len(chosen) - 1, -1, -1):
+                if _is_scenic(chosen[index], scenic_pref):
+                    chosen[index] = nearest
+                    break
+            else:
+                chosen[-1] = nearest
+        else:
+            chosen.append(nearest)
     return chosen
+
+
+def _scenic_first(chosen: list[Place]) -> list[Place]:
+    """A walk should start with a place to see, not with a café."""
+    if len(chosen) < 2 or chosen[0].category not in FOOD_CATEGORIES:
+        return chosen
+    for index in range(1, len(chosen)):
+        if chosen[index].category not in FOOD_CATEGORIES:
+            chosen[0], chosen[index] = chosen[index], chosen[0]
+            break
+    return chosen
+
+
+def serialize_place(place: Place) -> dict:
+    count = int(place.rating_count or 0)
+    total = int(place.rating_sum or 0)
+    return {
+        "id": place.id,
+        "name": place.name,
+        "category": place.category,
+        "category_label": CATEGORY_LABELS.get(place.category, place.category),
+        "lat": place.lat,
+        "lng": place.lng,
+        "address": place.address,
+        "city": place.city,
+        "rating_avg": round(total / count, 2) if count else 0.0,
+        "reviews_count": count,
+    }
+
+
+async def get_place(session: AsyncSession, place_id: int) -> Place | None:
+    return await session.get(Place, place_id)
 
 
 async def suggest_route(
@@ -228,7 +342,7 @@ async def suggest_route(
     mood: str,
     categories: Sequence[str] | None = None,
 ) -> dict:
-    categories = list(categories or MOOD_CATEGORIES.get(mood, MOOD_CATEGORIES["calm"]))
+    categories = list(categories or mood_categories(mood))
     places = await places_nearby(
         session,
         redis,
@@ -245,6 +359,7 @@ async def suggest_route(
         places,
         target_distance_m=target / STRAIGHT_LINE_FACTOR,
         max_points=min(settings.suggest_max_points, max(3, duration_min // 8)),
+        mood=mood,
     )
     if not stops:
         return {
@@ -274,15 +389,21 @@ async def suggest_route(
         built = await router.route(points)
 
     city = await city_name(session, redis, external, settings, lat, lng)
-    message = ""
+    notes: list[str] = []
     requested_seconds = duration_min * 60
     if built.duration_s < requested_seconds * 0.6:
-        message = (
+        notes.append(
             "Маршрут получился короче запланированного: рядом не так много мест. "
             "Попробуйте увеличить радиус или выбрать другую тему."
         )
     elif len(stops) < 3:
-        message = "Мест рядом немного — попробуйте больший радиус или другую тему прогулки."
+        notes.append("Мест рядом немного — попробуйте больший радиус или другую тему прогулки.")
+    has_food = any(place.category in FOOD_CATEGORIES for place in stops)
+    has_scenic = any(place.category in SCENIC_CATEGORIES for place in stops)
+    if stops and not has_food:
+        notes.append("Рядом не нашлось кафе — маршрут пока только для прогулки.")
+    if stops and not has_scenic:
+        notes.append("Вокруг в основном кафе — попробуйте другой район или больший радиус.")
     return {
         "geometry": {"type": "LineString", "coordinates": [list(c) for c in built.coordinates]},
         "distance": built.distance_m,
@@ -296,10 +417,17 @@ async def suggest_route(
                 "lng": place.lng,
                 "address": place.address,
                 "order": index + 1,
+                "place_id": place.id,
+                "rating_avg": (
+                    round(int(place.rating_sum) / int(place.rating_count), 2)
+                    if place.rating_count
+                    else 0.0
+                ),
+                "reviews_count": int(place.rating_count or 0),
             }
             for index, place in enumerate(stops)
         ],
         "city": city,
         "fallback": built.fallback,
-        "message": message,
+        "message": " ".join(notes),
     }

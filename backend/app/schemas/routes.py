@@ -143,6 +143,9 @@ class SuggestStop(BaseModel):
     lng: float
     address: str = ""
     order: int
+    place_id: int | None = None
+    rating_avg: float = 0.0
+    reviews_count: int = 0
 
 
 class SuggestResponse(BaseModel):

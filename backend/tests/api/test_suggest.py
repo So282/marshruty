@@ -7,7 +7,8 @@ URL = "/api/routes/suggest"
 
 
 def calm_names():
-    return {"Vondelpark", "Dam Square", "Canal viewpoint"}
+    # calm still mixes scenery with a food stop
+    return {"Vondelpark", "Canal viewpoint", "Dam Square", "Cafe de Jaren"}
 
 
 async def test_suggest_builds_a_route_through_nearby_places(client, fake_external):
@@ -25,12 +26,25 @@ async def test_suggest_builds_a_route_through_nearby_places(client, fake_externa
     assert isinstance(body["message"], str)  # may hint that the loop is shorter than requested
     assert {stop["name"] for stop in body["stops"]} == calm_names()
     assert [stop["order"] for stop in body["stops"]] == list(range(1, len(body["stops"]) + 1))
-    assert all(
-        stop["category"] in {"nature", "sight", "view"} for stop in body["stops"]
-    )
+    categories = {stop["category"] for stop in body["stops"]}
+    assert "food" in categories
+    assert categories & {"nature", "view", "sight"}
+    assert body["stops"][0]["category"] != "food"  # a walk starts with a place to see
+    assert all(isinstance(stop["place_id"], int) for stop in body["stops"])
     assert fake_external.poi_calls == 1
     # suggestions are not persisted as routes, but the POIs are cached in the DB
     assert (await client.get("/api/routes")).json()["total"] == 0
+
+
+async def test_suggest_keeps_food_and_scenery_balanced_for_every_mood(client):
+    for mood in ("calm", "explore", "food", "nature"):
+        r = await client.post(
+            URL, json={**AMS_CENTER, "radius": 1500, "duration_min": 60, "mood": mood}
+        )
+        assert r.status_code == 200, (mood, r.text)
+        categories = {stop["category"] for stop in r.json()["stops"]}
+        assert "food" in categories, (mood, categories)
+        assert categories & {"nature", "view", "sight", "culture", "history"}, (mood, categories)
 
 
 async def test_suggest_respects_explicit_categories(client, fake_external):
@@ -89,11 +103,11 @@ async def test_suggest_validation(client):
 async def test_suggest_persists_and_reuses_places(app, client, fake_external):
     await client.post(URL, json={**AMS_CENTER, "radius": 1500, "duration_min": 60, "mood": "calm"})
     async with app.state.session_factory() as session:
-        # only the POIs matching the calm mood categories are stored
-        assert await session.scalar(select(func.count()).select_from(Place)) == 3
+        # every POI matching the (now balanced) calm categories is stored
+        assert await session.scalar(select(func.count()).select_from(Place)) == 4
     # the same query is served from the KV cache, without another external call
     await client.post(URL, json={**AMS_CENTER, "radius": 1500, "duration_min": 60, "mood": "calm"})
     assert fake_external.poi_calls == 1
     async with app.state.session_factory() as session:
-        assert await session.scalar(select(func.count()).select_from(Place)) == 3
+        assert await session.scalar(select(func.count()).select_from(Place)) == 4
         assert await session.scalar(select(func.count()).select_from(Route)) == 0

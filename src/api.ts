@@ -87,6 +87,9 @@ export type SuggestStop = {
   lng: number;
   address: string;
   order: number;
+  place_id: number | null;
+  rating_avg: number;
+  reviews_count: number;
 };
 
 export type SuggestResponse = {
@@ -115,6 +118,28 @@ export type Place = {
   lat: number;
   lng: number;
   address: string;
+  city: string;
+  rating_avg: number;
+  reviews_count: number;
+};
+
+export type PlaceDetail = Place & { external_id: string; source: string };
+
+export type PlaceReview = {
+  id: number;
+  place_id: number;
+  rating: number;
+  text: string;
+  user: { id: number; username: string; avatar_url: string };
+  is_mine: boolean;
+  is_hidden: boolean;
+  created_at: string;
+  updated_at: string;
+};
+
+export type PlaceReviewPage = Page<PlaceReview> & {
+  summary: RatingSummary;
+  my_review: PlaceReview | null;
 };
 
 export type Complaint = {
@@ -162,6 +187,7 @@ const ERROR_MESSAGES: Record<string, string> = {
   not_route_owner: "Это не ваш маршрут",
   route_not_found: "Маршрут не найден",
   review_not_found: "Отзыв не найден",
+  place_not_found: "Место не найдено",
   review_exists: "Вы уже оставили отзыв на этот маршрут",
   unknown_tag: "Неизвестный тег",
   not_review_owner: "Можно редактировать только свой отзыв",
@@ -435,7 +461,6 @@ export function listReviews(routeId: number, page = 1, limit = 20, sort: "new" |
     `/routes/${routeId}/reviews?page=${page}&limit=${limit}&sort=${sort}`,
   );
 }
-
 export function createReview(routeId: number, rating: number, text: string) {
   return request<Review>(`/routes/${routeId}/reviews`, {
     method: "POST",
@@ -474,6 +499,42 @@ export function nearbyPlaces(params: {
   if (params.radius) query.set("radius", String(params.radius));
   (params.categories || []).forEach((c) => query.append("categories", c));
   return request<{ items: Place[]; total: number; city: string }>(`/places?${query}`);
+}
+
+export function getPlace(placeId: number) {
+  return request<PlaceDetail>(`/places/${placeId}`);
+}
+
+export function listPlaceReviews(
+  placeId: number,
+  page = 1,
+  limit = 20,
+  sort: "new" | "rating" = "new",
+) {
+  return request<PlaceReviewPage>(
+    `/places/${placeId}/reviews?page=${page}&limit=${limit}&sort=${sort}`,
+  );
+}
+
+export function createPlaceReview(placeId: number, rating: number, text: string) {
+  return request<PlaceReview>(`/places/${placeId}/reviews`, {
+    method: "POST",
+    body: JSON.stringify({ rating, text }),
+  });
+}
+
+export function updatePlaceReview(
+  reviewId: number,
+  payload: { rating?: number; text?: string; is_hidden?: boolean },
+) {
+  return request<PlaceReview>(`/place-reviews/${reviewId}`, {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deletePlaceReview(reviewId: number) {
+  return request<void>(`/place-reviews/${reviewId}`, { method: "DELETE" });
 }
 
 // --------------------------------------------------------------------------- tags & complaints

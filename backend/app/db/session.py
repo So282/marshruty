@@ -65,6 +65,23 @@ def create_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSessi
     return async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
 
 
+# Columns added after the first release. ``create_all`` cannot alter existing
+# SQLite tables, so development databases are upgraded in place.
+_SQLITE_COLUMN_UPGRADES: tuple[tuple[str, str, str], ...] = (
+    ("places", "rating_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("places", "rating_sum", "INTEGER NOT NULL DEFAULT 0"),
+)
+
+
+def _upgrade_sqlite(connection) -> None:
+    if connection.dialect.name != "sqlite":
+        return
+    for table, column, ddl in _SQLITE_COLUMN_UPGRADES:
+        rows = connection.exec_driver_sql(f"PRAGMA table_info({table})").fetchall()
+        if column not in {row[1] for row in rows}:
+            connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+
+
 async def ensure_schema(engine: AsyncEngine) -> None:
     """Create tables for SQLite deployments (Alembic owns PostgreSQL schema)."""
     from app.db.base import Base
@@ -72,6 +89,7 @@ async def ensure_schema(engine: AsyncEngine) -> None:
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await conn.run_sync(_upgrade_sqlite)
 
 
 async def ping(engine: AsyncEngine) -> bool:

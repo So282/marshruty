@@ -40,7 +40,19 @@ async def test_places_returns_weighted_categories(client):
     assert body["total"] == 6 and len(body["items"]) == 6
     assert body["city"] == "Amsterdam"
     item = body["items"][0]
-    assert set(item) == {"id", "name", "category", "category_label", "lat", "lng", "address"}
+    assert set(item) == {
+        "id",
+        "name",
+        "category",
+        "category_label",
+        "lat",
+        "lng",
+        "address",
+        "city",
+        "rating_avg",
+        "reviews_count",
+    }
+    assert item["rating_avg"] == 0.0 and item["reviews_count"] == 0
     assert item["category_label"] and item["category_label"] != item["category"]
 
     food = await client.get(
