@@ -1,0 +1,23 @@
+# Local development: HTTP only, Swagger enabled, DB/Redis exposed on localhost.
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
+services:
+  postgres:
+    ports:
+      - "127.0.0.1:15432:5432"
+  redis:
+    ports:
+      - "127.0.0.1:16379:6379"
+  backend:
+    environment:
+      ENVIRONMENT: dev
+      LOG_JSON: "false"
+      CORS_ORIGINS: http://localhost:8443,http://127.0.0.1:8443
+    ports:
+      - "127.0.0.1:8000:8000"
+  migrate:
+    environment:
+      ENVIRONMENT: dev
+      CORS_ORIGINS: http://localhost:8443,http://127.0.0.1:8443
+  nginx:
+    volumes:
+      - ./nginx/templates-dev:/etc/nginx/templates:ro
