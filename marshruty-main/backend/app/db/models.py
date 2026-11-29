@@ -1,15 +1,21 @@
-"""ORM models — a 1:1 implementation of the schema from the specification (section 5, 12)."""
+"""ORM models.
+
+Portable between PostgreSQL (production) and SQLite (dev/demo/tests):
+JSON columns use ``JSONB`` on PostgreSQL, geometry is stored as GeoJSON text
+plus a bounding box / centroid used for fast radius filtering.
+"""
 
 from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
-from geoalchemy2 import Geography
 from sqlalchemy import (
+    JSON,
     BigInteger,
     Boolean,
     CheckConstraint,
     DateTime,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -23,6 +29,8 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
+
+JSONType = JSON().with_variant(JSONB(), "postgresql")
 
 
 class Role(StrEnum):
@@ -69,10 +77,13 @@ class Route(Base):
         CheckConstraint("distance >= 0", name="distance_non_negative"),
         CheckConstraint("views_count >= 0", name="views_non_negative"),
         CheckConstraint("likes_count >= 0", name="likes_non_negative"),
+        CheckConstraint("rating_count >= 0", name="rating_count_non_negative"),
+        CheckConstraint("rating_sum >= 0", name="rating_sum_non_negative"),
         Index("idx_routes_author", "author_id"),
-        Index("idx_routes_geometry", "route_geometry", postgresql_using="gist"),
         Index("idx_routes_public", "is_public"),
         Index("idx_routes_created", "created_at"),
+        Index("idx_routes_center", "center_lat", "center_lng"),
+        Index("idx_routes_city", "city"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -81,18 +92,24 @@ class Route(Base):
     author_id: Mapped[int] = mapped_column(
         ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
-    waypoints: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False)
-    route_geometry: Mapped[Any] = mapped_column(
-        Geography(geometry_type="LINESTRING", srid=4326, spatial_index=False),
-        nullable=False,
-        deferred=True,
-    )
+    city: Mapped[str] = mapped_column(String(120), nullable=False, server_default="")
+    waypoints: Mapped[list[dict[str, Any]]] = mapped_column(JSONType, nullable=False)
+    # GeoJSON LineString, e.g. {"type": "LineString", "coordinates": [[lng, lat], ...]}
+    route_geometry: Mapped[str] = mapped_column(Text, nullable=False)
+    center_lat: Mapped[float] = mapped_column(Float, nullable=False, server_default=text("0"))
+    center_lng: Mapped[float] = mapped_column(Float, nullable=False, server_default=text("0"))
+    bbox_min_lat: Mapped[float] = mapped_column(Float, nullable=False, server_default=text("0"))
+    bbox_min_lng: Mapped[float] = mapped_column(Float, nullable=False, server_default=text("0"))
+    bbox_max_lat: Mapped[float] = mapped_column(Float, nullable=False, server_default=text("0"))
+    bbox_max_lng: Mapped[float] = mapped_column(Float, nullable=False, server_default=text("0"))
     duration: Mapped[int] = mapped_column(Integer, nullable=False)
     distance: Mapped[int] = mapped_column(Integer, nullable=False)
     is_public: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
     is_hidden: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
     views_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
     likes_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    rating_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    rating_sum: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -136,6 +153,59 @@ class Like(Base):
     )
 
 
+class Review(Base):
+    """One review per user per route; rating 1..5 plus an optional comment."""
+
+    __tablename__ = "reviews"
+    __mapper_args__ = {"eager_defaults": True}
+    __table_args__ = (
+        CheckConstraint("rating >= 1 AND rating <= 5", name="rating_range"),
+        UniqueConstraint("user_id", "route_id", name="uq_reviews_user_route"),
+        Index("idx_reviews_route", "route_id", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    route_id: Mapped[int] = mapped_column(
+        ForeignKey("routes.id", ondelete="CASCADE"), nullable=False
+    )
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    rating: Mapped[int] = mapped_column(Integer, nullable=False)
+    # column stays "text" in the database; the attribute avoids shadowing sqlalchemy.text
+    review_text: Mapped[str] = mapped_column("text", Text, nullable=False, server_default="")
+    is_hidden: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class Place(Base):
+    """Cached OpenStreetMap point of interest (cafés, museums, parks, ...)."""
+
+    __tablename__ = "places"
+    __mapper_args__ = {"eager_defaults": True}
+    __table_args__ = (
+        UniqueConstraint("source", "external_id", name="uq_places_source_external"),
+        Index("idx_places_coords", "lat", "lng"),
+        Index("idx_places_category", "category"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    source: Mapped[str] = mapped_column(String(20), nullable=False, server_default="osm")
+    external_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    category: Mapped[str] = mapped_column(String(40), nullable=False)
+    lat: Mapped[float] = mapped_column(Float, nullable=False)
+    lng: Mapped[float] = mapped_column(Float, nullable=False)
+    address: Mapped[str] = mapped_column(String(255), nullable=False, server_default="")
+    city: Mapped[str] = mapped_column(String(120), nullable=False, server_default="")
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
 class Complaint(Base):
     __tablename__ = "complaints"
     __mapper_args__ = {"eager_defaults": True}
@@ -149,6 +219,7 @@ class Complaint(Base):
             "route_id",
             unique=True,
             postgresql_where=text("status = 'pending'"),
+            sqlite_where=text("status = 'pending'"),
         ),
     )
 
@@ -172,7 +243,9 @@ class RouteView(Base):
         Index("idx_views_route", "route_id"),
     )
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True
+    )
     route_id: Mapped[int] = mapped_column(
         ForeignKey("routes.id", ondelete="CASCADE"), nullable=False
     )

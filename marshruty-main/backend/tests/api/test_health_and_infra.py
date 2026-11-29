@@ -1,13 +1,19 @@
 import time
 
 import jwt
-from redis.asyncio import Redis
 from sqlalchemy import func, select
 
+from app.core.kv import MemoryKV
 from app.db.models import User
+from app.main import create_app
 from app.services.bootstrap import ensure_admin
 from tests.conftest import make_client
 from tests.helpers import login
+
+
+class BrokenKV(MemoryKV):
+    async def ping(self) -> bool:
+        raise ConnectionError("kv is down")
 
 
 async def test_liveness(client):
@@ -21,22 +27,30 @@ async def test_readiness_ok(client):
     assert r.json() == {"status": "ok", "checks": {"database": "ok", "redis": "ok"}}
 
 
-async def test_readiness_degraded_when_redis_is_down(app, client):
-    app.state.redis = Redis.from_url("redis://127.0.0.1:1/0", socket_connect_timeout=0.2)
+async def test_readiness_degraded_when_the_kv_backend_is_down(app, client):
+    app.state.redis = BrokenKV()
     r = await client.get("/api/health/ready")
     assert r.status_code == 503
     assert r.json()["checks"] == {"database": "ok", "redis": "unavailable"}
 
 
-async def test_swagger_only_in_dev(app_factory):
-    prod_like = await app_factory(environment="production")
-    async with make_client(prod_like) as c:
-        assert (await c.get("/api/docs")).status_code == 404
-        assert (await c.get("/api/openapi.json")).status_code == 404
-    dev = await app_factory(environment="dev")
+async def test_swagger_only_in_non_production(settings):
+    dev = create_app(settings.model_copy(update={"environment": "test"}))
     async with make_client(dev) as c:
         assert (await c.get("/api/docs")).status_code == 200
         assert (await c.get("/api/openapi.json")).status_code == 200
+
+    prod_settings = settings.model_copy(
+        update={
+            "environment": "production",
+            "database_url": "postgresql+asyncpg://user:pass@localhost:5432/marshruty",
+            "redis_url": "redis://localhost:6379/0",
+        }
+    )
+    prod = create_app(prod_settings)
+    async with make_client(prod) as c:
+        assert (await c.get("/api/docs")).status_code == 404
+        assert (await c.get("/api/openapi.json")).status_code == 404
 
 
 async def test_unknown_path_uses_error_envelope(client):
@@ -109,7 +123,9 @@ async def test_bootstrap_admin_is_created_once(app_factory):
     )
     async with make_client(app) as c:
         tokens = await login(c, "root@example.com", "Sup3rSecret!pw")
-        me = await c.get("/api/auth/me", headers={"Authorization": f"Bearer {tokens['access_token']}"})
+        me = await c.get(
+            "/api/auth/me", headers={"Authorization": f"Bearer {tokens['access_token']}"}
+        )
         assert me.json()["role"] == "admin"
     # a second start (e.g. another replica) must not fail or duplicate the user
     await ensure_admin(app.state.session_factory, app.state.settings)
@@ -117,10 +133,18 @@ async def test_bootstrap_admin_is_created_once(app_factory):
         assert await session.scalar(select(func.count()).select_from(User)) == 1
 
 
-async def test_token_signed_with_other_secret_is_rejected(client):
+async def test_token_signed_with_another_secret_is_rejected(client, app):
     now = int(time.time())
+    settings = app.state.settings
     forged = jwt.encode(
-        {"sub": "1", "type": "access", "jti": "x" * 32, "iss": "trailmaps", "iat": now, "exp": now + 60},
+        {
+            "sub": "1",
+            "type": "access",
+            "jti": "x" * 32,
+            "iss": settings.jwt_issuer,
+            "iat": now,
+            "exp": now + 60,
+        },
         "another-secret-another-secret-another-secret",
         algorithm="HS256",
     )

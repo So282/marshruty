@@ -1,13 +1,15 @@
-"""Initial schema: users, routes, tags, route_tags, likes, complaints, route_views.
+"""Initial schema (v2): users, routes, tags, likes, reviews, places, complaints, views.
+
+Geometry is stored as GeoJSON text plus a bounding box / centre, so the same
+schema works on SQLite (development) and PostgreSQL (production) without PostGIS.
 
 Revision ID: 0001
 Revises:
-Create Date: 2026-10-26
+Create Date: 2026-11-29
 """
 
 import sqlalchemy as sa
 from alembic import op
-from geoalchemy2 import Geography
 from sqlalchemy.dialects import postgresql
 
 revision = "0001"
@@ -16,11 +18,10 @@ branch_labels = None
 depends_on = None
 
 NOW = sa.text("now()")
+JSON = sa.JSON().with_variant(postgresql.JSONB(), "postgresql")
 
 
 def upgrade() -> None:
-    op.execute("CREATE EXTENSION IF NOT EXISTS postgis")
-
     op.create_table(
         "users",
         sa.Column("id", sa.Integer(), nullable=False),
@@ -56,18 +57,23 @@ def upgrade() -> None:
         sa.Column("name", sa.String(255), nullable=False),
         sa.Column("description", sa.Text(), nullable=False, server_default=""),
         sa.Column("author_id", sa.Integer(), nullable=False),
-        sa.Column("waypoints", postgresql.JSONB(), nullable=False),
-        sa.Column(
-            "route_geometry",
-            Geography(geometry_type="LINESTRING", srid=4326, spatial_index=False),
-            nullable=False,
-        ),
+        sa.Column("city", sa.String(120), nullable=False, server_default=""),
+        sa.Column("waypoints", JSON, nullable=False),
+        sa.Column("route_geometry", sa.Text(), nullable=False),
+        sa.Column("center_lat", sa.Float(), nullable=False, server_default=sa.text("0")),
+        sa.Column("center_lng", sa.Float(), nullable=False, server_default=sa.text("0")),
+        sa.Column("bbox_min_lat", sa.Float(), nullable=False, server_default=sa.text("0")),
+        sa.Column("bbox_min_lng", sa.Float(), nullable=False, server_default=sa.text("0")),
+        sa.Column("bbox_max_lat", sa.Float(), nullable=False, server_default=sa.text("0")),
+        sa.Column("bbox_max_lng", sa.Float(), nullable=False, server_default=sa.text("0")),
         sa.Column("duration", sa.Integer(), nullable=False),
         sa.Column("distance", sa.Integer(), nullable=False),
         sa.Column("is_public", sa.Boolean(), nullable=False, server_default=sa.text("true")),
         sa.Column("is_hidden", sa.Boolean(), nullable=False, server_default=sa.text("false")),
         sa.Column("views_count", sa.Integer(), nullable=False, server_default=sa.text("0")),
         sa.Column("likes_count", sa.Integer(), nullable=False, server_default=sa.text("0")),
+        sa.Column("rating_count", sa.Integer(), nullable=False, server_default=sa.text("0")),
+        sa.Column("rating_sum", sa.Integer(), nullable=False, server_default=sa.text("0")),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=NOW),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, server_default=NOW),
         sa.PrimaryKeyConstraint("id", name="pk_routes"),
@@ -78,11 +84,14 @@ def upgrade() -> None:
         sa.CheckConstraint("distance >= 0", name="ck_routes_distance_non_negative"),
         sa.CheckConstraint("views_count >= 0", name="ck_routes_views_non_negative"),
         sa.CheckConstraint("likes_count >= 0", name="ck_routes_likes_non_negative"),
+        sa.CheckConstraint("rating_count >= 0", name="ck_routes_rating_count_non_negative"),
+        sa.CheckConstraint("rating_sum >= 0", name="ck_routes_rating_sum_non_negative"),
     )
     op.create_index("idx_routes_author", "routes", ["author_id"])
-    op.create_index("idx_routes_geometry", "routes", ["route_geometry"], postgresql_using="gist")
     op.create_index("idx_routes_public", "routes", ["is_public"])
     op.create_index("idx_routes_created", "routes", ["created_at"])
+    op.create_index("idx_routes_center", "routes", ["center_lat", "center_lng"])
+    op.create_index("idx_routes_city", "routes", ["city"])
 
     op.create_table(
         "route_tags",
@@ -115,6 +124,46 @@ def upgrade() -> None:
     )
 
     op.create_table(
+        "reviews",
+        sa.Column("id", sa.Integer(), nullable=False),
+        sa.Column("route_id", sa.Integer(), nullable=False),
+        sa.Column("user_id", sa.Integer(), nullable=False),
+        sa.Column("rating", sa.Integer(), nullable=False),
+        sa.Column("text", sa.Text(), nullable=False, server_default=""),
+        sa.Column("is_hidden", sa.Boolean(), nullable=False, server_default=sa.text("false")),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=NOW),
+        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, server_default=NOW),
+        sa.PrimaryKeyConstraint("id", name="pk_reviews"),
+        sa.ForeignKeyConstraint(
+            ["route_id"], ["routes.id"], name="fk_reviews_route_id_routes", ondelete="CASCADE"
+        ),
+        sa.ForeignKeyConstraint(
+            ["user_id"], ["users.id"], name="fk_reviews_user_id_users", ondelete="CASCADE"
+        ),
+        sa.UniqueConstraint("user_id", "route_id", name="uq_reviews_user_route"),
+        sa.CheckConstraint("rating >= 1 AND rating <= 5", name="ck_reviews_rating_range"),
+    )
+    op.create_index("idx_reviews_route", "reviews", ["route_id", "created_at"])
+
+    op.create_table(
+        "places",
+        sa.Column("id", sa.Integer(), nullable=False),
+        sa.Column("source", sa.String(20), nullable=False, server_default="osm"),
+        sa.Column("external_id", sa.String(64), nullable=False),
+        sa.Column("name", sa.String(255), nullable=False),
+        sa.Column("category", sa.String(40), nullable=False),
+        sa.Column("lat", sa.Float(), nullable=False),
+        sa.Column("lng", sa.Float(), nullable=False),
+        sa.Column("address", sa.String(255), nullable=False, server_default=""),
+        sa.Column("city", sa.String(120), nullable=False, server_default=""),
+        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, server_default=NOW),
+        sa.PrimaryKeyConstraint("id", name="pk_places"),
+        sa.UniqueConstraint("source", "external_id", name="uq_places_source_external"),
+    )
+    op.create_index("idx_places_coords", "places", ["lat", "lng"])
+    op.create_index("idx_places_category", "places", ["category"])
+
+    op.create_table(
         "complaints",
         sa.Column("id", sa.Integer(), nullable=False),
         sa.Column("user_id", sa.Integer(), nullable=False),
@@ -140,11 +189,12 @@ def upgrade() -> None:
         ["user_id", "route_id"],
         unique=True,
         postgresql_where=sa.text("status = 'pending'"),
+        sqlite_where=sa.text("status = 'pending'"),
     )
 
     op.create_table(
         "route_views",
-        sa.Column("id", sa.BigInteger(), autoincrement=True, nullable=False),
+        sa.Column("id", sa.BigInteger().with_variant(sa.Integer(), "sqlite"), autoincrement=True, nullable=False),
         sa.Column("route_id", sa.Integer(), nullable=False),
         sa.Column("user_id", sa.Integer(), nullable=True),
         sa.Column("viewed_at", sa.DateTime(timezone=True), nullable=False, server_default=NOW),
@@ -159,7 +209,6 @@ def upgrade() -> None:
     op.create_index("idx_views_date", "route_views", ["viewed_at"])
     op.create_index("idx_views_route", "route_views", ["route_id"])
 
-    # Default tags from the specification (section 3.1)
     tags = sa.table("tags", sa.column("name", sa.String), sa.column("color", sa.String))
     op.bulk_insert(
         tags,
@@ -168,6 +217,8 @@ def upgrade() -> None:
             {"name": "развлечения", "color": "#9254de"},
             {"name": "прогулка", "color": "#36cfc9"},
             {"name": "исторический", "color": "#d4a017"},
+            {"name": "природа", "color": "#4f9d69"},
+            {"name": "вид", "color": "#4f7dd9"},
         ],
     )
 
@@ -175,6 +226,8 @@ def upgrade() -> None:
 def downgrade() -> None:
     op.drop_table("route_views")
     op.drop_table("complaints")
+    op.drop_table("places")
+    op.drop_table("reviews")
     op.drop_table("likes")
     op.drop_table("route_tags")
     op.drop_table("routes")

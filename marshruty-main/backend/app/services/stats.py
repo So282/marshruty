@@ -1,3 +1,4 @@
+from collections import defaultdict
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 
@@ -5,7 +6,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import UnprocessableError
-from app.core.geo import iter_buckets
+from app.core.geo import bucket_start, iter_buckets
 from app.db.models import Complaint, Like, Role, Route, RouteView, User
 from app.schemas.admin import Granularity
 
@@ -35,6 +36,14 @@ def _bounds(start: date, end: date) -> tuple[datetime, datetime]:
     )
 
 
+def _as_date(value: Any) -> date:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    return date.fromisoformat(str(value)[:10])
+
+
 async def _series(
     session: AsyncSession,
     *,
@@ -45,17 +54,23 @@ async def _series(
     granularity: Granularity,
 ) -> list[dict[str, Any]]:
     lower, upper = _bounds(start, end)
-    # table/column/granularity come from code constants and a validated enum — never from input
+    # table/column come from code constants; only the granularity is aggregated in Python
+    dialect = session.get_bind().dialect.name
+    if dialect == "sqlite":
+        expression = f"date({column})"
+    else:
+        expression = f"date_trunc('day', {column} AT TIME ZONE 'UTC')::date"
     sql = text(
-        f"SELECT date_trunc('{granularity.value}', {column} AT TIME ZONE 'UTC')::date AS bucket, "
-        f"count(*) AS cnt FROM {table} WHERE {column} >= :lower AND {column} < :upper "
-        "GROUP BY 1 ORDER BY 1"
+        f"SELECT {expression} AS bucket, count(*) AS cnt FROM {table} "
+        f"WHERE {column} >= :lower AND {column} < :upper GROUP BY 1 ORDER BY 1"
     )
     rows = (await session.execute(sql, {"lower": lower, "upper": upper})).all()
-    counts = {row.bucket: int(row.cnt) for row in rows}
+    per_bucket: dict[date, int] = defaultdict(int)
+    for row in rows:
+        per_bucket[bucket_start(_as_date(row.bucket), granularity.value)] += int(row.cnt)
     return [
-        {"period": b, "count": counts.get(b, 0)}
-        for b in iter_buckets(start, end, granularity.value)
+        {"period": bucket, "count": per_bucket.get(bucket, 0)}
+        for bucket in iter_buckets(start, end, granularity.value)
     ]
 
 

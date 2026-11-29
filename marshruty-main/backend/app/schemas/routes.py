@@ -13,6 +13,7 @@ MAX_TAGS_PER_ROUTE = 10
 
 class RouteSort(StrEnum):
     POPULAR = "popular"
+    RATING = "rating"
     LIKES = "likes"
     VIEWS = "views"
     NEW = "new"
@@ -79,6 +80,7 @@ class RouteOut(BaseModel):
     id: int
     name: str
     description: str
+    city: str = ""
     author: AuthorOut
     duration: int
     distance: int
@@ -87,6 +89,8 @@ class RouteOut(BaseModel):
     tags: list[TagOut]
     views_count: int
     likes_count: int
+    rating_avg: float = 0.0
+    reviews_count: int = 0
     geometry: GeoJSONLineString
     created_at: datetime
     updated_at: datetime
@@ -115,3 +119,37 @@ class VisibilityUpdate(BaseModel):
 class VisibilityOut(BaseModel):
     id: int
     is_hidden: bool
+
+
+# --------------------------------------------------------------------- suggestions
+
+Mood = Literal["calm", "explore", "food", "nature"]
+
+
+class SuggestRequest(BaseModel):
+    lat: Latitude
+    lng: Longitude
+    radius: int = Field(default=1500, ge=200, le=6000, description="search radius, metres")
+    duration_min: int = Field(default=60, ge=15, le=360)
+    mood: Mood = "calm"
+    categories: list[str] = Field(default_factory=list, max_length=6)
+
+
+class SuggestStop(BaseModel):
+    name: str
+    category: str
+    category_label: str
+    lat: float
+    lng: float
+    address: str = ""
+    order: int
+
+
+class SuggestResponse(BaseModel):
+    geometry: GeoJSONLineString
+    distance: int
+    duration: int
+    stops: list[SuggestStop]
+    city: str = ""
+    fallback: bool = False
+    message: str = ""

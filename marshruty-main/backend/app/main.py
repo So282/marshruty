@@ -1,4 +1,4 @@
-"""Application factory and lifespan (startup/shutdown of DB, Redis, OSRM client, workers)."""
+"""Application factory and lifespan (startup/shutdown of DB, cache, HTTP clients, workers)."""
 
 import asyncio
 import contextlib
@@ -11,17 +11,18 @@ from pathlib import Path
 import httpx
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from redis.asyncio import Redis
 
 from app.api.router import api_router
 from app.core.config import Settings, get_settings
 from app.core.errors import register_exception_handlers
+from app.core.kv import create_kv
 from app.core.logging import configure_logging
 from app.core.middleware import RequestContextMiddleware
 from app.core.ratelimit import RateLimitMiddleware
-from app.db.session import create_engine, create_session_factory
+from app.db.session import create_engine, create_session_factory, ensure_schema
 from app.services.bootstrap import ensure_admin
-from app.services.osrm import OSRMClient
+from app.services.external import ExternalServices
+from app.services.routing import RoutingClient
 from app.services.views import flush_views
 
 logger = logging.getLogger(__name__)
@@ -46,29 +47,32 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     engine = create_engine(settings)
     session_factory = create_session_factory(engine)
-    redis = Redis.from_url(
-        settings.redis_url,
-        decode_responses=True,
-        socket_connect_timeout=5,
-        socket_timeout=5,
-        health_check_interval=30,
-    )
+    cache = create_kv(settings)
     http_client = httpx.AsyncClient(
-        timeout=settings.osrm_timeout_seconds,
+        timeout=settings.routing_timeout_seconds,
         limits=httpx.Limits(max_connections=50, max_keepalive_connections=10),
+        headers={"User-Agent": settings.external_user_agent},
     )
     app.state.engine = engine
     app.state.session_factory = session_factory
-    app.state.redis = redis
-    app.state.osrm = OSRMClient(settings.osrm_url, http_client, settings.osrm_profile)
+    app.state.redis = cache
+    app.state.router = RoutingClient(
+        settings.routing_url,
+        http_client,
+        settings.routing_profile,
+        fallback_enabled=settings.routing_fallback_enabled,
+    )
+    app.state.external = ExternalServices(http_client, settings)
 
     (Path(settings.upload_dir) / "avatars").mkdir(parents=True, exist_ok=True)
     os.umask(0o022)
 
     try:
+        if settings.is_sqlite:
+            await ensure_schema(engine)
         await ensure_admin(session_factory, settings)
     except Exception:
-        logger.exception("Bootstrap admin failed (is the database migrated?)")
+        logger.exception("Startup initialisation failed (are migrations applied?)")
 
     flusher = None
     if settings.views_flush_interval_seconds > 0:
@@ -84,11 +88,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             with contextlib.suppress(asyncio.CancelledError):
                 await flusher
         try:
-            await flush_views(redis, session_factory)
+            await flush_views(cache, session_factory)
         except Exception:
             logger.exception("Final views flush failed")
         await http_client.aclose()
-        await redis.aclose()
+        await cache.aclose()
         await engine.dispose()
         logger.info("Application stopped")
 

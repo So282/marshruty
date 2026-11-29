@@ -42,19 +42,27 @@ async def test_register_validation(client):
 
 async def test_login_returns_token_pair_and_sets_last_login(client):
     await client.post("/api/auth/register", json=REGISTER)
-    r = await client.post("/api/auth/login", json={"email": "NEW.user@example.com", "password": PASSWORD})
+    r = await client.post(
+        "/api/auth/login", json={"email": "NEW.user@example.com", "password": PASSWORD}
+    )
     assert r.status_code == 200
     tokens = r.json()
     assert tokens["token_type"] == "bearer"
-    assert tokens["expires_in"] == 15 * 60 and tokens["refresh_expires_in"] == 30 * 86400
-    me = await client.get("/api/auth/me", headers={"Authorization": f"Bearer {tokens['access_token']}"})
+    assert tokens["expires_in"] == 60 * 60 and tokens["refresh_expires_in"] == 30 * 86400
+    me = await client.get(
+        "/api/auth/me", headers={"Authorization": f"Bearer {tokens['access_token']}"}
+    )
     assert me.status_code == 200 and me.json()["last_login"] is not None
 
 
 async def test_wrong_password_and_unknown_user_look_identical(client):
     await client.post("/api/auth/register", json=REGISTER)
-    wrong = await client.post("/api/auth/login", json={"email": "new.user@example.com", "password": "Wrong123"})
-    unknown = await client.post("/api/auth/login", json={"email": "ghost@example.com", "password": "Wrong123"})
+    wrong = await client.post(
+        "/api/auth/login", json={"email": "new.user@example.com", "password": "Wrong123"}
+    )
+    unknown = await client.post(
+        "/api/auth/login", json={"email": "ghost@example.com", "password": "Wrong123"}
+    )
     assert wrong.status_code == unknown.status_code == 401
     assert wrong.json()["error"] == unknown.json()["error"]
     assert wrong.json()["error"]["code"] == "invalid_credentials"
@@ -87,7 +95,9 @@ async def test_successful_login_resets_failure_counter(app_factory):
 
 async def test_disabled_account_cannot_login(app, client):
     await create_user_in_db(app, email="off@example.com", username="offline", is_active=False)
-    r = await client.post("/api/auth/login", json={"email": "off@example.com", "password": PASSWORD})
+    r = await client.post(
+        "/api/auth/login", json={"email": "off@example.com", "password": PASSWORD}
+    )
     assert r.status_code == 403 and r.json()["error"]["code"] == "account_disabled"
 
 
@@ -98,8 +108,9 @@ async def test_me_requires_a_valid_token(client):
     assert r.status_code == 401 and r.json()["error"]["code"] == "invalid_token"
 
 
-async def test_expired_access_token(client, alice, settings):
+async def test_expired_access_token(client, alice, app):
     now = int(time.time())
+    settings = app.state.settings
     expired = jwt.encode(
         {
             "sub": str(alice.id),
@@ -131,7 +142,9 @@ async def test_refresh_rotates_and_old_refresh_token_is_dead(client, alice):
     assert r.status_code == 200
     new = r.json()
     assert new["refresh_token"] != first
-    me = await client.get("/api/auth/me", headers={"Authorization": f"Bearer {new['access_token']}"})
+    me = await client.get(
+        "/api/auth/me", headers={"Authorization": f"Bearer {new['access_token']}"}
+    )
     assert me.status_code == 200
     replay = await client.post("/api/auth/refresh", json={"refresh_token": first})
     assert replay.status_code == 401 and replay.json()["error"]["code"] == "token_revoked"
@@ -146,7 +159,9 @@ async def test_logout_revokes_access_and_refresh_tokens(client, alice):
     assert r.status_code == 204
     me = await client.get("/api/auth/me", headers=alice.headers)
     assert me.status_code == 401 and me.json()["error"]["code"] == "token_revoked"
-    refresh = await client.post("/api/auth/refresh", json={"refresh_token": alice.tokens["refresh_token"]})
+    refresh = await client.post(
+        "/api/auth/refresh", json={"refresh_token": alice.tokens["refresh_token"]}
+    )
     assert refresh.status_code == 401
 
 

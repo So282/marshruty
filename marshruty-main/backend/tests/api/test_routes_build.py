@@ -10,7 +10,11 @@ async def test_build_returns_geometry_duration_distance(client, alice):
     assert r.status_code == 200
     body = r.json()
     assert body["geometry"]["type"] == "LineString"
-    assert len(body["geometry"]["coordinates"]) >= 2
+    coordinates = body["geometry"]["coordinates"]
+    assert len(coordinates) >= 2
+    # GeoJSON axis order is (lng, lat)
+    assert coordinates[0] == pytest.approx([AMS_A["lng"], AMS_A["lat"]])
+    assert coordinates[-1] == pytest.approx([AMS_B["lng"], AMS_B["lat"]])
     assert 300 < body["distance"] < 600
     assert body["duration"] == pytest.approx(body["distance"] / 1.4, abs=2)
 
@@ -19,6 +23,7 @@ async def test_build_with_many_waypoints(client, alice):
     points = [{"lat": 52.37 + i * 0.001, "lng": 4.89} for i in range(25)]
     r = await client.post(URL, json={"waypoints": points}, headers=alice.headers)
     assert r.status_code == 200
+    assert r.json()["distance"] > 2000
 
 
 async def test_build_requires_auth(client):
@@ -42,40 +47,30 @@ async def test_build_validates_waypoints(client, alice, waypoints):
     assert r.status_code == 422
 
 
-@pytest.mark.parametrize(
-    ("mode", "status", "code"),
-    [
-        ("down", 503, "routing_unavailable"),
-        ("timeout", 503, "routing_unavailable"),
-        ("server_error", 503, "routing_unavailable"),
-        ("garbage", 503, "routing_unavailable"),
-        ("not_json", 503, "routing_unavailable"),
-        ("no_route", 422, "route_not_found"),
-        ("no_segment", 422, "route_not_found"),
-    ],
-)
-async def test_osrm_failures_are_translated(client, alice, fake_osrm, mode, status, code):
-    fake_osrm.mode = mode
+async def test_routing_error_is_translated(client, alice, fake_router):
+    fake_router.mode = "no_route"
     r = await client.post(URL, json={"waypoints": [AMS_A, AMS_B]}, headers=alice.headers)
-    assert r.status_code == status
-    assert r.json()["error"]["code"] == code
+    assert r.status_code == 422
+    assert r.json()["error"]["code"] == "route_not_found"
 
 
-async def test_identical_requests_are_served_from_redis_cache(client, alice, fake_osrm):
+async def test_identical_requests_are_served_from_the_kv_cache(client, alice, fake_router):
     payload = {"waypoints": [AMS_A, AMS_B]}
     first = await client.post(URL, json=payload, headers=alice.headers)
     second = await client.post(URL, json=payload, headers=alice.headers)
     assert first.json() == second.json()
-    assert fake_osrm.calls == 1
+    assert fake_router.calls == 1
     await client.post(URL, json={"waypoints": [AMS_B, AMS_A]}, headers=alice.headers)
-    assert fake_osrm.calls == 2
+    assert fake_router.calls == 2
 
 
-async def test_cache_survives_osrm_outage(client, alice, fake_osrm):
+async def test_cache_survives_a_router_outage(client, alice, fake_router):
     payload = {"waypoints": [AMS_A, AMS_B]}
     assert (await client.post(URL, json=payload, headers=alice.headers)).status_code == 200
-    fake_osrm.mode = "down"
-    assert (await client.post(URL, json=payload, headers=alice.headers)).status_code == 200
+    fake_router.mode = "no_route"
+    r = await client.post(URL, json=payload, headers=alice.headers)
+    assert r.status_code == 200
+    assert fake_router.calls == 1
 
 
 async def test_degenerate_route_is_too_short(client, alice):

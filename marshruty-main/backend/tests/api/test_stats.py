@@ -1,7 +1,8 @@
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import text
+from sqlalchemy import update
 
+from app.db.models import User
 from app.services.views import flush_views
 from tests.helpers import create_route
 
@@ -28,11 +29,15 @@ async def test_overview_numbers(app, client, alice, bob, manager, admin):
     await client.get(f"/api/routes/{r1['id']}", headers=bob.headers)
     await flush_views(app.state.redis, app.state.session_factory)
     await client.post(
-        "/api/complaints", json={"route_id": r1["id"], "description": "spam route"}, headers=bob.headers
+        "/api/complaints",
+        json={"route_id": r1["id"], "description": "spam route"},
+        headers=bob.headers,
     )
-    await client.put(f"/api/admin/routes/{r1['id']}/visibility", json={"is_hidden": True}, headers=admin.headers)
+    await client.put(
+        f"/api/admin/routes/{r1['id']}/visibility", json={"is_hidden": True}, headers=admin.headers
+    )
     async with app.state.session_factory() as session:
-        await session.execute(text("UPDATE users SET is_active = false WHERE username = 'bob'"))
+        await session.execute(update(User).where(User.username == "bob").values(is_active=False))
         await session.commit()
 
     body = (await client.get(OVERVIEW, headers=admin.headers)).json()
@@ -60,16 +65,32 @@ async def test_users_stats_default_period_is_last_30_days(client, alice, bob, ma
 
 
 async def test_users_stats_respects_range_and_backdated_users(app, client, manager):
+    now = datetime.now(UTC)
     async with app.state.session_factory() as session:
-        await session.execute(
-            text(
-                "INSERT INTO users (email, username, password_hash, created_at) VALUES "
-                "('old1@example.com','old1','x', now() - interval '10 days'),"
-                "('old2@example.com','old2','x', now() - interval '10 days'),"
-                "('ancient@example.com','ancient','x', now() - interval '200 days')"
-            )
+        session.add_all(
+            [
+                User(
+                    email="old1@example.com",
+                    username="old1",
+                    password_hash="x",
+                    created_at=now - timedelta(days=10),
+                ),
+                User(
+                    email="old2@example.com",
+                    username="old2",
+                    password_hash="x",
+                    created_at=now - timedelta(days=10),
+                ),
+                User(
+                    email="ancient@example.com",
+                    username="ancient",
+                    password_hash="x",
+                    created_at=now - timedelta(days=200),
+                ),
+            ]
         )
         await session.commit()
+
     day = (today() - timedelta(days=10)).isoformat()
     r = await client.get(USERS, params={"date_from": day, "date_to": day}, headers=manager.headers)
     assert r.json()["series"] == [{"period": day, "count": 2}]

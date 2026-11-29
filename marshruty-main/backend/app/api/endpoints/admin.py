@@ -1,9 +1,9 @@
-from datetime import date
+﻿from datetime import date
 from typing import Annotated
 
 from fastapi import APIRouter, Query
 
-from app.api.deps import AdminUser, RedisDep, SessionDep, StaffUser
+from app.api.deps import AdminUser, CacheDep, SessionDep, StaffUser
 from app.core.errors import NotFoundError
 from app.db.models import Role, Route
 from app.schemas.admin import (
@@ -51,7 +51,7 @@ async def set_route_visibility(
     payload: VisibilityUpdate,
     _: AdminUser,
     session: SessionDep,
-    redis: RedisDep,
+    redis: CacheDep,
 ):
     route = await session.get(Route, route_id)
     if route is None:

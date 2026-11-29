@@ -1,11 +1,10 @@
-"""FastAPI dependencies: settings, DB session, Redis, OSRM, authentication, RBAC."""
+"""FastAPI dependencies: settings, DB session, cache, routing, authentication, RBAC."""
 
 from collections.abc import AsyncIterator, Callable, Coroutine
 from typing import Annotated, Any
 
 from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
@@ -13,7 +12,8 @@ from app.core.errors import ForbiddenError, UnauthorizedError
 from app.core.security import decode_token
 from app.db.models import Role, User
 from app.services import auth as auth_service
-from app.services.osrm import OSRMClient
+from app.services.external import ExternalServices
+from app.services.routing import RoutingClient
 
 bearer_scheme = HTTPBearer(auto_error=False, scheme_name="BearerAuth")
 
@@ -27,12 +27,16 @@ async def get_session(request: Request) -> AsyncIterator[AsyncSession]:
         yield session
 
 
-def get_redis(request: Request) -> Redis:
+def get_cache(request: Request):
     return request.app.state.redis
 
 
-def get_osrm(request: Request) -> OSRMClient:
-    return request.app.state.osrm
+def get_router(request: Request) -> RoutingClient:
+    return request.app.state.router
+
+
+def get_external(request: Request) -> ExternalServices:
+    return request.app.state.external
 
 
 def client_ip(request: Request) -> str:
@@ -41,15 +45,16 @@ def client_ip(request: Request) -> str:
 
 SettingsDep = Annotated[Settings, Depends(get_settings_dep)]
 SessionDep = Annotated[AsyncSession, Depends(get_session)]
-RedisDep = Annotated[Redis, Depends(get_redis)]
-OsrmDep = Annotated[OSRMClient, Depends(get_osrm)]
+CacheDep = Annotated[Any, Depends(get_cache)]
+RouterDep = Annotated[RoutingClient, Depends(get_router)]
+ExternalDep = Annotated[ExternalServices, Depends(get_external)]
 
 
 async def get_optional_user(
     request: Request,
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
     session: SessionDep,
-    redis: RedisDep,
+    redis: CacheDep,
     settings: SettingsDep,
 ) -> User | None:
     """Anonymous access is allowed, but a *presented* token must be valid."""

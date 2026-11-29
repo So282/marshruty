@@ -1,6 +1,6 @@
-from fastapi import APIRouter, Depends, Request, Response, status
+﻿from fastapi import APIRouter, Depends, Request, Response, status
 
-from app.api.deps import CurrentUser, RedisDep, SessionDep, SettingsDep, client_ip
+from app.api.deps import CurrentUser, CacheDep, SessionDep, SettingsDep, client_ip
 from app.api.limits import rate_limit_ip
 from app.schemas.auth import LoginRequest, LogoutRequest, RefreshRequest, RegisterRequest, TokenPair
 from app.schemas.users import UserMe
@@ -25,7 +25,7 @@ async def login(
     payload: LoginRequest,
     request: Request,
     session: SessionDep,
-    redis: RedisDep,
+    redis: CacheDep,
     settings: SettingsDep,
 ):
     return await auth_service.login(
@@ -40,7 +40,7 @@ async def login(
 
 @router.post("/refresh", response_model=TokenPair, dependencies=[auth_limit])
 async def refresh(
-    payload: RefreshRequest, session: SessionDep, redis: RedisDep, settings: SettingsDep
+    payload: RefreshRequest, session: SessionDep, redis: CacheDep, settings: SettingsDep
 ):
     return await auth_service.refresh_tokens(session, redis, settings, payload.refresh_token)
 
@@ -49,7 +49,7 @@ async def refresh(
 async def logout(
     request: Request,
     user: CurrentUser,
-    redis: RedisDep,
+    redis: CacheDep,
     settings: SettingsDep,
     payload: LogoutRequest | None = None,
 ) -> Response:

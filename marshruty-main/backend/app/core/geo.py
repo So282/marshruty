@@ -3,8 +3,10 @@
 import math
 from collections.abc import Sequence
 from datetime import date, timedelta
+from typing import Any
 
 EARTH_RADIUS_M = 6_371_008.8
+METERS_PER_DEG_LAT = 111_320.0
 
 # (lng, lat) — GeoJSON / PostGIS axis order
 Coordinate = Sequence[float]
@@ -27,8 +29,41 @@ def to_linestring_wkt(coords: Sequence[Coordinate]) -> str:
     return "LINESTRING(" + ", ".join(f"{c[0]:.7f} {c[1]:.7f}" for c in coords) + ")"
 
 
-def point_ewkt(lat: float, lng: float) -> str:
-    return f"SRID=4326;POINT({lng:.7f} {lat:.7f})"
+def to_geojson(coords: Sequence[Coordinate]) -> dict[str, Any]:
+    return {
+        "type": "LineString",
+        "coordinates": [[round(float(c[0]), 6), round(float(c[1]), 6)] for c in coords],
+    }
+
+
+def coords_from_geojson(geometry: dict[str, Any] | str) -> list[Coordinate]:
+    import json
+
+    data = json.loads(geometry) if isinstance(geometry, str) else geometry
+    return [(float(c[0]), float(c[1])) for c in data.get("coordinates", [])]
+
+
+def bounds_of(coords: Sequence[Coordinate]) -> dict[str, float]:
+    """Bounding box + centroid (lng, lat order preserved) for a polyline."""
+    if not coords:
+        return {
+            "center_lat": 0.0,
+            "center_lng": 0.0,
+            "bbox_min_lat": 0.0,
+            "bbox_min_lng": 0.0,
+            "bbox_max_lat": 0.0,
+            "bbox_max_lng": 0.0,
+        }
+    lngs = [c[0] for c in coords]
+    lats = [c[1] for c in coords]
+    return {
+        "center_lat": round(sum(lats) / len(lats), 6),
+        "center_lng": round(sum(lngs) / len(lngs), 6),
+        "bbox_min_lat": min(lats),
+        "bbox_min_lng": min(lngs),
+        "bbox_max_lat": max(lats),
+        "bbox_max_lng": max(lngs),
+    }
 
 
 def _point_segment_distance(p: Coordinate, a: Coordinate, b: Coordinate) -> float:
@@ -62,10 +97,31 @@ def simplify_coords(coords: Sequence[Coordinate], tolerance: float) -> list[Coor
     return [c for c, k in zip(coords, keep, strict=True) if k]
 
 
+def order_points_nearest(start: Coordinate, points: Sequence[Coordinate]) -> list[Coordinate]:
+    """Greedy nearest-neighbour ordering — good enough for a walking route."""
+    remaining = list(points)
+    ordered: list[Coordinate] = []
+    current = start
+    while remaining:
+        nearest = min(remaining, key=lambda p: haversine_m(current, p))
+        ordered.append(nearest)
+        remaining.remove(nearest)
+        current = nearest
+    return ordered
+
+
+def interpolate_straight(a: Coordinate, b: Coordinate, steps: int = 24) -> list[Coordinate]:
+    """Densify a straight segment so the polyline follows the globe nicely."""
+    return [
+        (a[0] + (b[0] - a[0]) * i / steps, a[1] + (b[1] - a[1]) * i / steps)
+        for i in range(steps + 1)
+    ]
+
+
 def bucket_start(day: date, granularity: str) -> date:
     if granularity == "day":
         return day
-    if granularity == "week":  # PostgreSQL date_trunc('week') -> Monday
+    if granularity == "week":  # ISO week, same as date_trunc('week')
         return day - timedelta(days=day.weekday())
     if granularity == "month":
         return day.replace(day=1)

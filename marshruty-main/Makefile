@@ -1,16 +1,33 @@
-.PHONY: install lint test up up-dev down migrate test-services
+.PHONY: install install-dev dev seed test lint build up up-dev down migrate logs
+
+# ---- backend -----------------------------------------------------------------
 
 install:
-	cd backend && pip install -r requirements-dev.txt
+	cd backend && python -m pip install -r requirements.txt
+
+install-dev:
+	cd backend && python -m pip install -r requirements-dev.txt
+
+# Zero-infrastructure local API: SQLite + in-process cache.
+dev:
+	cd backend && python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+
+# Demo content (accounts, routes in several cities, places, reviews).
+seed:
+	cd backend && python -m app.seed --reset --online
+
+test:
+	cd backend && python -m pytest -q
 
 lint:
-	cd backend && ruff check .
+	cd backend && python -m ruff check .
 
-test-services:
-	docker compose -f docker-compose.test.yml up -d
+# ---- frontend ----------------------------------------------------------------
 
-test: test-services
-	cd backend && pytest --cov=app --cov-report=term-missing
+build:
+	npm install --no-audit --no-fund && npm run build
+
+# ---- docker ------------------------------------------------------------------
 
 up:
 	docker compose up -d --build
@@ -23,3 +40,6 @@ down:
 
 migrate:
 	docker compose run --rm migrate
+
+logs:
+	docker compose logs -f backend nginx

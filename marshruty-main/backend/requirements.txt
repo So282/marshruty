@@ -1,15 +1,17 @@
-fastapi==0.116.1
-uvicorn[standard]==0.34.3
-pydantic==2.11.7
-pydantic-settings==2.10.1
-email-validator==2.2.0
-SQLAlchemy[asyncio]==2.0.41
+# Production dependencies (Python 3.12+).
+fastapi==0.165.0
+uvicorn[standard]==0.55.0
+pydantic==2.14.4
+pydantic-settings==2.16.3
+email-validator==2.4.0
+SQLAlchemy[asyncio]==2.1.9
+# SQLite is the zero-infrastructure default; PostgreSQL is used in production.
+aiosqlite==0.22.1
 asyncpg==0.30.0
-GeoAlchemy2==0.17.1
-alembic==1.16.1
-redis==6.2.0
-PyJWT==2.10.1
-bcrypt==4.3.0
-httpx==0.28.1
-python-multipart==0.0.20
-Pillow==11.3.0
+alembic==1.20.1
+redis==8.2.0
+PyJWT==2.15.1
+bcrypt==5.0.0
+httpx==0.29.0
+python-multipart==0.0.34
+Pillow==13.0.0

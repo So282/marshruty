@@ -1,8 +1,8 @@
-from typing import Annotated
+﻿from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, status
 
-from app.api.deps import CurrentUser, RedisDep, SessionDep, StaffUser
+from app.api.deps import CurrentUser, CacheDep, SessionDep, StaffUser
 from app.api.limits import rate_limit_user
 from app.db.models import ComplaintStatus
 from app.schemas.common import Page
@@ -42,6 +42,6 @@ async def update_complaint(
     payload: ComplaintUpdate,
     actor: StaffUser,
     session: SessionDep,
-    redis: RedisDep,
+    redis: CacheDep,
 ):
     return await svc.update_complaint(session, redis, actor, complaint_id, payload)

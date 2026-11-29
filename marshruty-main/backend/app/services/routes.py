@@ -1,43 +1,52 @@
-"""Route building (OSRM + Redis cache), CRUD, geo search, likes, list cache."""
+"""Route building (router + cache), CRUD, geo search, likes, list cache.
+
+Database-portable: distances are computed with an equirectangular approximation
+in SQL, so the same query works on SQLite and PostgreSQL without PostGIS.
+"""
 
 import hashlib
 import json
 import logging
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from geoalchemy2 import WKTElement
-from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from sqlalchemy import (
     ColumnElement,
     and_,
+    case,
     delete,
     desc,
     func,
-    literal_column,
     or_,
     select,
     true,
     update,
 )
-from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
-from app.core.errors import NotFoundError, UnprocessableError
-from app.core.geo import point_ewkt, simplify_coords, to_linestring_wkt
-from app.db.models import Like, Role, Route, RouteTag, Tag, User
+from app.core.errors import NotFoundError, ServiceUnavailableError, UnprocessableError
+from app.core.geo import (
+    METERS_PER_DEG_LAT,
+    bounds_of,
+    coords_from_geojson,
+    haversine_m,
+    simplify_coords,
+    to_geojson,
+)
+from app.db.models import Like, Review, Role, Route, RouteTag, Tag, User
 from app.schemas.common import make_page
 from app.schemas.routes import RouteCreate, RouteSort, RouteUpdate
-from app.services.osrm import OSRMClient
+from app.services.routing import BuiltLeg, RoutingClient, RoutingError, RoutingUnavailable
 
 logger = logging.getLogger(__name__)
 
-OSRM_CACHE_PREFIX = "osrm:route:"
+ROUTE_CACHE_PREFIX = "route:build:"
 LIST_VERSION_KEY = "routes:list:version"
 LIST_CACHE_PREFIX = "routes:list:"
 MIN_ROUTE_DISTANCE_M = 10
@@ -47,24 +56,17 @@ DEFAULT_RADIUS_M = 5000
 # --------------------------------------------------------------------------- building
 
 
-@dataclass(frozen=True, slots=True)
-class BuiltRoute:
-    coordinates: list[tuple[float, float]]  # (lng, lat)
-    distance_m: int
-    duration_s: int
-
-
 async def build_route(
     *,
-    redis: Redis,
-    osrm: OSRMClient,
+    redis,
+    router: RoutingClient,
     settings: Settings,
     points: Sequence[tuple[float, float]],  # (lat, lng)
-) -> BuiltRoute:
+) -> BuiltLeg:
     digest = hashlib.sha256(
         ";".join(f"{lat:.6f},{lng:.6f}" for lat, lng in points).encode()
     ).hexdigest()
-    key = OSRM_CACHE_PREFIX + digest
+    key = ROUTE_CACHE_PREFIX + digest
 
     if settings.route_cache_ttl_seconds > 0:
         try:
@@ -74,15 +76,23 @@ async def build_route(
         if cached:
             try:
                 data = json.loads(cached)
-                return BuiltRoute(
+                return BuiltLeg(
                     coordinates=[(float(c[0]), float(c[1])) for c in data["c"]],
                     distance_m=int(data["d"]),
                     duration_s=int(data["t"]),
                 )
             except (ValueError, KeyError, TypeError):
-                logger.warning("Corrupted OSRM cache entry %s", key)
+                logger.warning("Corrupted route cache entry %s", key)
 
-    result = await osrm.route(points)
+    try:
+        result = await router.route(points)
+    except RoutingError as exc:
+        raise UnprocessableError("No walkable route", code="route_not_found") from exc
+    except RoutingUnavailable as exc:
+        raise ServiceUnavailableError(
+            "Routing service is unavailable", code="routing_unavailable"
+        ) from exc
+
     if result.distance_m > settings.max_route_distance_m:
         raise UnprocessableError(
             f"Route is longer than {settings.max_route_distance_m} m", code="route_too_long"
@@ -90,17 +100,16 @@ async def build_route(
     if result.distance_m < MIN_ROUTE_DISTANCE_M:
         raise UnprocessableError("Route is too short", code="route_too_short")
 
-    built = BuiltRoute(result.coordinates, result.distance_m, result.duration_s)
     if settings.route_cache_ttl_seconds > 0:
         payload = json.dumps(
-            {"c": built.coordinates, "d": built.distance_m, "t": built.duration_s},
+            {"c": result.coordinates, "d": result.distance_m, "t": result.duration_s},
             separators=(",", ":"),
         )
         try:
             await redis.set(key, payload, ex=settings.route_cache_ttl_seconds)
         except RedisError:
-            logger.warning("Could not cache OSRM route")
-    return built
+            logger.warning("Could not cache built route")
+    return result
 
 
 # --------------------------------------------------------------------------- visibility
@@ -124,7 +133,7 @@ def likeable_visibility(viewer: User) -> ColumnElement[bool]:
 # --------------------------------------------------------------------------- cache version
 
 
-async def bump_list_version(redis: Redis) -> None:
+async def bump_list_version(redis) -> None:
     try:
         await redis.incr(LIST_VERSION_KEY)
     except RedisError:
@@ -134,11 +143,19 @@ async def bump_list_version(redis: Redis) -> None:
 # --------------------------------------------------------------------------- querying
 
 
-def _columns(origin_ewkt: str | None, with_waypoints: bool) -> list[Any]:
+def _distance_sq(lat: float, lng: float) -> ColumnElement[float]:
+    """Squared distance in metres from (lat, lng) to the route centre."""
+    dy = (Route.center_lat - lat) * METERS_PER_DEG_LAT
+    dx = (Route.center_lng - lng) * (METERS_PER_DEG_LAT * math.cos(math.radians(lat)))
+    return dx * dx + dy * dy
+
+
+def _columns(with_waypoints: bool) -> list[Any]:
     cols: list[Any] = [
         Route.id,
         Route.name,
         Route.description,
+        Route.city,
         Route.author_id,
         Route.duration,
         Route.distance,
@@ -146,32 +163,35 @@ def _columns(origin_ewkt: str | None, with_waypoints: bool) -> list[Any]:
         Route.is_hidden,
         Route.views_count,
         Route.likes_count,
+        Route.rating_count,
+        Route.rating_sum,
+        Route.route_geometry,
+        Route.center_lat,
+        Route.center_lng,
         Route.created_at,
         Route.updated_at,
-        literal_column("ST_AsGeoJSON(routes.route_geometry)").label("geometry"),
         User.username.label("author_username"),
         User.avatar_url.label("author_avatar_url"),
     ]
     if with_waypoints:
         cols.append(Route.waypoints)
-    if origin_ewkt is not None:
-        cols.append(
-            func.ST_Distance(Route.route_geometry, func.ST_GeogFromText(origin_ewkt)).label(
-                "distance_from_user"
-            )
-        )
     return cols
 
 
-def _row_to_dict(row: Any, *, simplify_tolerance: float | None) -> dict[str, Any]:
+def _row_to_dict(
+    row: Any, *, simplify_tolerance: float | None, origin: tuple[float, float] | None = None
+) -> dict[str, Any]:
     m = row._mapping
-    geometry = json.loads(m["geometry"])
+    geometry = json.loads(m["route_geometry"])
     if simplify_tolerance:
         geometry["coordinates"] = simplify_coords(geometry["coordinates"], simplify_tolerance)
+    reviews_count = int(m["rating_count"] or 0)
+    rating_sum = int(m["rating_sum"] or 0)
     item: dict[str, Any] = {
         "id": m["id"],
         "name": m["name"],
         "description": m["description"],
+        "city": m["city"],
         "author": {
             "id": m["author_id"],
             "username": m["author_username"],
@@ -183,6 +203,8 @@ def _row_to_dict(row: Any, *, simplify_tolerance: float | None) -> dict[str, Any
         "is_hidden": m["is_hidden"],
         "views_count": m["views_count"],
         "likes_count": m["likes_count"],
+        "rating_avg": round(rating_sum / reviews_count, 2) if reviews_count else 0.0,
+        "reviews_count": reviews_count,
         "geometry": geometry,
         "created_at": m["created_at"],
         "updated_at": m["updated_at"],
@@ -192,8 +214,10 @@ def _row_to_dict(row: Any, *, simplify_tolerance: float | None) -> dict[str, Any
     }
     if "waypoints" in m:
         item["waypoints"] = m["waypoints"]
-    if "distance_from_user" in m and m["distance_from_user"] is not None:
-        item["distance_from_user"] = int(round(m["distance_from_user"]))
+    if origin is not None:
+        item["distance_from_user"] = int(
+            round(haversine_m((m["center_lng"], m["center_lat"]), (origin[1], origin[0])))
+        )
     return item
 
 
@@ -239,10 +263,14 @@ def _jsonable(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 async def get_route_detail(
-    session: AsyncSession, route_id: int, viewer: User | None
+    session: AsyncSession,
+    route_id: int,
+    viewer: User | None,
+    *,
+    origin: tuple[float, float] | None = None,
 ) -> dict[str, Any] | None:
     result = await session.execute(
-        select(*_columns(None, True))
+        select(*_columns(True))
         .select_from(Route)
         .join(User, User.id == Route.author_id)
         .where(Route.id == route_id, read_visibility(viewer))
@@ -250,7 +278,7 @@ async def get_route_detail(
     row = result.first()
     if row is None:
         return None
-    item = _row_to_dict(row, simplify_tolerance=None)
+    item = _row_to_dict(row, simplify_tolerance=None, origin=origin)
     await _attach_tags(session, [item])
     if viewer is not None:
         await _attach_likes(session, [item], viewer.id)
@@ -264,8 +292,10 @@ class RouteFilters:
     radius: int | None = None
     duration_min: int | None = None
     duration_max: int | None = None
+    city: str | None = None
     tags: list[str] | None = None
     tags_match: str = "any"
+    search: str | None = None
     sort: RouteSort = RouteSort.POPULAR
     page: int = 1
     limit: int = 20
@@ -295,12 +325,12 @@ async def _page_query(
     order_by: list[Any],
     page: int,
     limit: int,
-    origin_ewkt: str | None,
+    origin: tuple[float, float] | None,
     simplify_tolerance: float | None,
 ) -> tuple[list[dict[str, Any]], int]:
     total = await session.scalar(select(func.count()).select_from(Route).where(*conditions))
     result = await session.execute(
-        select(*_columns(origin_ewkt, False))
+        select(*_columns(False))
         .select_from(Route)
         .join(User, User.id == Route.author_id)
         .where(*conditions)
@@ -308,12 +338,14 @@ async def _page_query(
         .limit(limit)
         .offset((page - 1) * limit)
     )
-    items = [_row_to_dict(r, simplify_tolerance=simplify_tolerance) for r in result.all()]
+    items = [
+        _row_to_dict(r, simplify_tolerance=simplify_tolerance, origin=origin) for r in result.all()
+    ]
     await _attach_tags(session, items)
     return items, int(total or 0)
 
 
-def _order(sort: RouteSort) -> list[Any]:
+def _order(sort: RouteSort, origin: tuple[float, float] | None) -> list[Any]:
     if sort == RouteSort.LIKES:
         return [desc(Route.likes_count), desc(Route.id)]
     if sort == RouteSort.VIEWS:
@@ -322,13 +354,32 @@ def _order(sort: RouteSort) -> list[Any]:
         return [desc(Route.created_at), desc(Route.id)]
     if sort == RouteSort.DURATION:
         return [Route.duration.asc(), Route.id.asc()]
-    # "popular" (default): likes weigh more than views
-    return [desc(Route.likes_count * 5 + Route.views_count), desc(Route.created_at), desc(Route.id)]
+    if sort == RouteSort.RATING:
+        return [desc(Route.rating_sum), desc(Route.rating_count), desc(Route.id)]
+    if sort == RouteSort.DISTANCE and origin is not None:
+        return [_distance_sq(origin[0], origin[1]).asc(), Route.id.asc()]
+    # "popular" (default): ratings weigh more than likes, likes more than views
+    return [
+        desc(Route.rating_sum * 20 + Route.likes_count * 5 + Route.views_count),
+        desc(Route.created_at),
+        desc(Route.id),
+    ]
+
+
+def _near_conditions(origin: tuple[float, float], radius_m: int) -> list[ColumnElement[bool]]:
+    lat, lng = origin
+    dlat = radius_m / METERS_PER_DEG_LAT
+    dlng = radius_m / max(METERS_PER_DEG_LAT * math.cos(math.radians(lat)), 1.0)
+    return [
+        Route.center_lat.between(lat - dlat, lat + dlat),
+        Route.center_lng.between(lng - dlng, lng + dlng),
+        _distance_sq(lat, lng) <= float(radius_m * radius_m),
+    ]
 
 
 async def list_public_routes(
     session: AsyncSession,
-    redis: Redis,
+    redis,
     settings: Settings,
     filters: RouteFilters,
     viewer: User | None,
@@ -337,15 +388,17 @@ async def list_public_routes(
     origin = None
     radius = None
     if filters.lat is not None and filters.lng is not None:
-        origin = point_ewkt(filters.lat, filters.lng)
+        origin = (filters.lat, filters.lng)
         radius = filters.radius or DEFAULT_RADIUS_M
 
     names = sorted({t.strip().lower() for t in filters.tags or [] if t.strip()})
+    city = (filters.city or "").strip().lower()
+    search = (filters.search or "").strip()
     cache_key = None
     if settings.list_cache_ttl_seconds > 0:
         params = {
             "o": origin, "r": radius, "dmin": filters.duration_min, "dmax": filters.duration_max,
-            "t": names, "m": filters.tags_match, "s": str(filters.sort),
+            "t": names, "m": filters.tags_match, "s": str(filters.sort), "c": city, "q": search,
             "p": filters.page, "l": filters.limit,
         }  # fmt: skip
         try:
@@ -366,14 +419,21 @@ async def list_public_routes(
                 logger.warning("Corrupted list cache entry")
 
     conditions: list[ColumnElement[bool]] = [Route.is_public.is_(True), Route.is_hidden.is_(False)]
-    if origin is not None:
-        near = func.ST_DWithin(Route.route_geometry, func.ST_GeogFromText(origin), radius)
-        conditions.append(near)
+    if origin is not None and radius:
+        conditions.extend(_near_conditions(origin, radius))
     if filters.duration_min is not None:
         conditions.append(Route.duration >= filters.duration_min)
     if filters.duration_max is not None:
         conditions.append(Route.duration <= filters.duration_max)
+    if city:
+        conditions.append(func.lower(Route.city) == city)
+    if search:
+        pattern = f"%{search.lower()}%"
+        conditions.append(
+            or_(func.lower(Route.name).like(pattern), func.lower(Route.description).like(pattern))
+        )
     if names:
+
         def has_tag(name_list: list[str]) -> ColumnElement[bool]:
             return (
                 select(1)
@@ -388,12 +448,7 @@ async def list_public_routes(
         else:
             conditions.append(has_tag(names))
 
-    order = _order(filters.sort)
-    if filters.sort == RouteSort.DISTANCE and origin is not None:
-        order = [
-            func.ST_Distance(Route.route_geometry, func.ST_GeogFromText(origin)),
-            Route.id,
-        ]
+    order = _order(filters.sort, origin)
 
     items, total = await _page_query(
         session,
@@ -401,7 +456,7 @@ async def list_public_routes(
         order_by=order,
         page=filters.page,
         limit=filters.limit,
-        origin_ewkt=origin,
+        origin=origin,
         simplify_tolerance=settings.list_geometry_tolerance_deg,
     )
     if cache_key is not None:
@@ -427,7 +482,7 @@ async def list_user_routes(
         order_by=[desc(Route.created_at), desc(Route.id)],
         page=page,
         limit=limit,
-        origin_ewkt=None,
+        origin=None,
         simplify_tolerance=settings.list_geometry_tolerance_deg,
     )
     await _attach_likes(session, items, user.id)
@@ -454,28 +509,34 @@ def _waypoints_json(points: Sequence[tuple[float, float]]) -> list[dict[str, flo
     return [{"lat": lat, "lng": lng} for lat, lng in points]
 
 
-def _geometry(built: BuiltRoute) -> WKTElement:
-    return WKTElement(to_linestring_wkt(built.coordinates), srid=4326)
+def _geometry_fields(built: BuiltLeg) -> dict[str, Any]:
+    geometry = to_geojson(built.coordinates)
+    return {
+        "route_geometry": json.dumps(geometry, separators=(",", ":")),
+        **bounds_of(geometry["coordinates"]),
+    }
 
 
 async def create_route(
     session: AsyncSession,
-    redis: Redis,
+    redis,
     *,
     author: User,
     data: RouteCreate,
-    built: BuiltRoute,
+    built: BuiltLeg,
     tag_ids: list[int],
+    city: str = "",
 ) -> int:
     route = Route(
         name=data.name,
         description=data.description,
         author_id=author.id,
+        city=city,
         waypoints=_waypoints_json([(w.lat, w.lng) for w in data.waypoints]),
-        route_geometry=_geometry(built),
         duration=built.duration_s,
         distance=built.distance_m,
         is_public=data.is_public,
+        **_geometry_fields(built),
     )
     session.add(route)
     await session.flush()
@@ -487,12 +548,13 @@ async def create_route(
 
 async def update_route(
     session: AsyncSession,
-    redis: Redis,
+    redis,
     route: Route,
     data: RouteUpdate,
     *,
-    built: BuiltRoute | None,
+    built: BuiltLeg | None,
     tag_ids: list[int] | None,
+    city: str | None = None,
 ) -> None:
     if data.name is not None:
         route.name = data.name
@@ -500,11 +562,14 @@ async def update_route(
         route.description = data.description
     if data.is_public is not None:
         route.is_public = data.is_public
+    if city is not None:
+        route.city = city
     if built is not None and data.waypoints is not None:
         route.waypoints = _waypoints_json([(w.lat, w.lng) for w in data.waypoints])
-        route.route_geometry = _geometry(built)
         route.duration = built.duration_s
         route.distance = built.distance_m
+        for field, value in _geometry_fields(built).items():
+            setattr(route, field, value)
     if tag_ids is not None:
         await session.execute(delete(RouteTag).where(RouteTag.route_id == route.id))
         session.add_all([RouteTag(route_id=route.id, tag_id=t) for t in tag_ids])
@@ -513,7 +578,7 @@ async def update_route(
     await bump_list_version(redis)
 
 
-async def delete_route(session: AsyncSession, redis: Redis, route: Route) -> None:
+async def delete_route(session: AsyncSession, redis, route: Route) -> None:
     await session.delete(route)
     await session.commit()
     await bump_list_version(redis)
@@ -538,7 +603,7 @@ async def _likes_count(session: AsyncSession, route_id: int) -> int:
     return int(await session.scalar(select(Route.likes_count).where(Route.id == route_id)) or 0)
 
 
-async def like_route(session: AsyncSession, redis: Redis, user: User, route_id: int) -> dict:
+async def like_route(session: AsyncSession, redis, user: User, route_id: int) -> dict:
     visible = await session.scalar(
         select(Route.id).where(Route.id == route_id, likeable_visibility(user))
     )
@@ -546,7 +611,7 @@ async def like_route(session: AsyncSession, redis: Redis, user: User, route_id: 
         raise NotFoundError("Route not found", code="route_not_found")
     try:
         inserted = await session.scalar(
-            pg_insert(Like)
+            _upsert_insert(session, Like)
             .values(user_id=user.id, route_id=route_id)
             .on_conflict_do_nothing(index_elements=["user_id", "route_id"])
             .returning(Like.id)
@@ -567,7 +632,7 @@ async def like_route(session: AsyncSession, redis: Redis, user: User, route_id: 
     return {"liked": True, "likes_count": await _likes_count(session, route_id)}
 
 
-async def unlike_route(session: AsyncSession, redis: Redis, user: User, route_id: int) -> dict:
+async def unlike_route(session: AsyncSession, redis, user: User, route_id: int) -> dict:
     exists = await session.scalar(select(Route.id).where(Route.id == route_id))
     if exists is None:
         raise NotFoundError("Route not found", code="route_not_found")
@@ -581,7 +646,9 @@ async def unlike_route(session: AsyncSession, redis: Redis, user: User, route_id
         await session.execute(
             update(Route)
             .where(Route.id == route_id)
-            .values(likes_count=func.greatest(Route.likes_count - 1, 0))
+            .values(
+                likes_count=case((Route.likes_count > 0, Route.likes_count - 1), else_=0)
+            )
             .execution_options(synchronize_session=False)
         )
     await session.commit()
@@ -590,12 +657,45 @@ async def unlike_route(session: AsyncSession, redis: Redis, user: User, route_id
     return {"liked": False, "likes_count": await _likes_count(session, route_id)}
 
 
-async def set_hidden(
-    session: AsyncSession, redis: Redis, route: Route, hidden: bool
-) -> None:
+async def set_hidden(session: AsyncSession, redis, route: Route, hidden: bool) -> None:
     if route.is_hidden != hidden:
         route.is_hidden = hidden
         route.updated_at = datetime.now(UTC)
         await session.commit()
         await bump_list_version(redis)
 
+
+def _upsert_insert(session: AsyncSession, model: type):
+    dialect = session.get_bind().dialect.name
+    if dialect == "sqlite":
+        from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+        return sqlite_insert(model)
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+    return pg_insert(model)
+
+
+# --------------------------------------------------------------------------- ratings
+
+
+async def recalculate_rating(session: AsyncSession, route_id: int) -> tuple[int, int]:
+    row = (
+        await session.execute(
+            select(func.count(), func.coalesce(func.sum(Review.rating), 0)).where(
+                Review.route_id == route_id, Review.is_hidden.is_(False)
+            )
+        )
+    ).one()
+    count, total = int(row[0] or 0), int(row[1] or 0)
+    await session.execute(
+        update(Route)
+        .where(Route.id == route_id)
+        .values(rating_count=count, rating_sum=total)
+        .execution_options(synchronize_session=False)
+    )
+    return count, total
+
+
+def geometry_coords(route: Route) -> list[tuple[float, float]]:
+    return coords_from_geojson(route.route_geometry)

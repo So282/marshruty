@@ -1,10 +1,9 @@
-name: trailmaps
+name: idu
 
 x-backend-env: &backend-env
   ENVIRONMENT: ${ENVIRONMENT:-production}
   DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
   REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
-  OSRM_URL: http://osrm:5000
   JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
   CORS_ORIGINS: ${CORS_ORIGINS:-}
   UPLOAD_DIR: /var/www/uploads
@@ -12,10 +11,17 @@ x-backend-env: &backend-env
   BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:-}
   BOOTSTRAP_ADMIN_USERNAME: ${BOOTSTRAP_ADMIN_USERNAME:-admin}
   BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-}
+  # Any OSRM-compatible foot router. The public FOSSGIS instance covers all of Russia;
+  # point this at your own OSRM/GraphHopper for production traffic.
+  ROUTING_URL: ${ROUTING_URL:-https://routing.openstreetmap.de/routed-foot}
+  ROUTING_PROFILE: ${ROUTING_PROFILE:-foot}
+  GEOCODER_URL: ${GEOCODER_URL:-https://nominatim.openstreetmap.org}
+  POI_URL: ${POI_URL:-https://overpass-api.de/api/interpreter}
+  EXTERNAL_USER_AGENT: ${EXTERNAL_USER_AGENT:-MarshrutyBot/2.0}
 
 services:
   postgres:
-    image: postgis/postgis:16-3.4
+    image: postgres:16-alpine
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER}
@@ -48,7 +54,7 @@ services:
   # One-shot job: applies Alembic migrations before the backend starts.
   migrate:
     build: ./backend
-    image: trailmaps-migrate:local
+    image: idu-migrate:local
     command: ["alembic", "upgrade", "head"]
     environment: *backend-env
     depends_on:
@@ -59,7 +65,7 @@ services:
 
   backend:
     build: ./backend
-    image: trailmaps-backend:local
+    image: idu-backend:local
     restart: unless-stopped
     environment: *backend-env
     volumes:
@@ -69,49 +75,7 @@ services:
         condition: service_completed_successfully
       redis:
         condition: service_healthy
-    networks: [internal]
-
-  # --- OSRM: download extract -> build pedestrian graph -> serve ---
-  osrm-download:
-    image: curlimages/curl:8.10.1
-    user: root
-    command:
-      - sh
-      - -c
-      - '[ -f /data/map.osm.pbf ] || curl -fL --retry 3 -o /data/map.osm.pbf "$${OSRM_PBF_URL}"'
-    environment:
-      OSRM_PBF_URL: ${OSRM_PBF_URL:-https://download.geofabrik.de/europe/monaco-latest.osm.pbf}
-    volumes:
-      - osrm_data:/data
-    restart: "no"
-    networks: [edge]
-
-  osrm-prepare:
-    image: ghcr.io/project-osrm/osrm-backend:latest
-    entrypoint: ["/bin/sh", "-c"]
-    command:
-      - >
-        [ -f /data/map.osrm.mldgr ] ||
-        (osrm-extract -p /opt/foot.lua /data/map.osm.pbf &&
-        osrm-partition /data/map.osrm && osrm-customize /data/map.osrm)
-    volumes:
-      - osrm_data:/data
-    depends_on:
-      osrm-download:
-        condition: service_completed_successfully
-    restart: "no"
-    networks: [internal]
-
-  osrm:
-    image: ghcr.io/project-osrm/osrm-backend:latest
-    restart: unless-stopped
-    command: ["osrm-routed", "--algorithm", "mld", "--max-viaroute-size", "100", "/data/map.osrm"]
-    volumes:
-      - osrm_data:/data:ro
-    depends_on:
-      osrm-prepare:
-        condition: service_completed_successfully
-    networks: [internal]
+    networks: [internal, edge]
 
   nginx:
     image: nginx:1.27-alpine
@@ -151,7 +115,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.frontend
-    image: trailmaps-frontend:local
+    image: idu-frontend:local
     volumes:
       - frontend_dist:/dist
     command: ["/bin/sh", "-c", "rm -rf /dist/* && cp -r /app/dist/. /dist/"]
@@ -162,14 +126,13 @@ volumes:
   postgres_data:
   redis_data:
   uploads_data:
-  osrm_data:
   frontend_dist:
   certs:
   certbot_webroot:
 
 networks:
-  # No outbound access, not reachable from outside: Postgres, Redis, OSRM and the API live here.
+  # No outbound access, not reachable from outside: Postgres and Redis live here.
   internal:
     internal: true
-  # Only nginx (published ports) and one-shot downloaders are attached to this one.
+  # nginx and the backend (which calls the routing/geocoding APIs) are attached here.
   edge:

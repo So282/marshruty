@@ -11,6 +11,35 @@ build/
 .env.local
 .env.*.local
 
+# python
+__pycache__/
+*.py[cod]
+.pylibs/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+
+# local data & artefacts
+*.db
+*.db-shm
+*.db-wal
+data/
+uploads/
+.pyshim/
+.tools/
+.piptmp/
+.npmcache/
+.edgeprofile/
+wheelhouse/
+shots/
+.tmp/
+zz*/
+pip-*/
+tmp*/
+
 # logs
 *.log
 npm-debug.log*

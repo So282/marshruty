@@ -3,15 +3,16 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request, Response, status
 
 from app.api.deps import (
+    CacheDep,
     CurrentUser,
+    ExternalDep,
     OptionalUser,
-    OsrmDep,
-    RedisDep,
+    RouterDep,
     SessionDep,
     SettingsDep,
     client_ip,
 )
-from app.api.limits import rate_limit_user
+from app.api.limits import rate_limit_ip, rate_limit_user
 from app.core.errors import ForbiddenError, NotFoundError
 from app.db.models import Role
 from app.schemas.common import Page
@@ -24,29 +25,38 @@ from app.schemas.routes import (
     RouteOut,
     RouteSort,
     RouteUpdate,
+    SuggestRequest,
+    SuggestResponse,
 )
+from app.services import places as places_service
 from app.services import routes as svc
 from app.services import views as views_service
 
 router = APIRouter(prefix="/routes", tags=["routes"])
 expensive_limit = Depends(rate_limit_user("build", "rate_limit_expensive_per_minute"))
+suggest_limit = Depends(rate_limit_ip("suggest", "rate_limit_expensive_per_minute"))
 
 
 def _not_found() -> NotFoundError:
     return NotFoundError("Route not found", code="route_not_found")
 
 
+async def _city_for(external, lat: float, lng: float) -> str:
+    place = await external.reverse(lat, lng)
+    return getattr(place, "city", "") if place else ""
+
+
 @router.post("/build", response_model=BuildRouteResponse, dependencies=[expensive_limit])
 async def build_route(
     payload: BuildRouteRequest,
     user: CurrentUser,
-    redis: RedisDep,
-    osrm: OsrmDep,
+    redis: CacheDep,
+    router_client: RouterDep,
     settings: SettingsDep,
 ):
     built = await svc.build_route(
         redis=redis,
-        osrm=osrm,
+        router=router_client,
         settings=settings,
         points=[(w.lat, w.lng) for w in payload.waypoints],
     )
@@ -55,6 +65,31 @@ async def build_route(
         "duration": built.duration_s,
         "distance": built.distance_m,
     }
+
+
+@router.post("/suggest", response_model=SuggestResponse, dependencies=[suggest_limit])
+async def suggest_route(
+    payload: SuggestRequest,
+    session: SessionDep,
+    redis: CacheDep,
+    external: ExternalDep,
+    router_client: RouterDep,
+    settings: SettingsDep,
+):
+    """Build a walk through real nearby places — works in any city."""
+    return await places_service.suggest_route(
+        session,
+        redis,
+        external,
+        router_client,
+        settings,
+        lat=payload.lat,
+        lng=payload.lng,
+        radius=payload.radius,
+        duration_min=payload.duration_min,
+        mood=payload.mood,
+        categories=payload.categories,
+    )
 
 
 @router.post(
@@ -67,19 +102,21 @@ async def create_route(
     payload: RouteCreate,
     user: CurrentUser,
     session: SessionDep,
-    redis: RedisDep,
-    osrm: OsrmDep,
+    redis: CacheDep,
+    router_client: RouterDep,
+    external: ExternalDep,
     settings: SettingsDep,
 ):
     tag_ids = await svc.resolve_tag_ids(session, payload.tag_ids)
     built = await svc.build_route(
         redis=redis,
-        osrm=osrm,
+        router=router_client,
         settings=settings,
         points=[(w.lat, w.lng) for w in payload.waypoints],
     )
+    city = await _city_for(external, payload.waypoints[0].lat, payload.waypoints[0].lng)
     route_id = await svc.create_route(
-        session, redis, author=user, data=payload, built=built, tag_ids=tag_ids
+        session, redis, author=user, data=payload, built=built, tag_ids=tag_ids, city=city
     )
     return await svc.get_route_detail(session, route_id, user)
 
@@ -87,7 +124,7 @@ async def create_route(
 @router.get("", response_model=Page[RouteOut])
 async def list_routes(
     session: SessionDep,
-    redis: RedisDep,
+    redis: CacheDep,
     settings: SettingsDep,
     viewer: OptionalUser,
     lat: Annotated[float | None, Query(ge=-90, le=90, allow_inf_nan=False)] = None,
@@ -95,6 +132,8 @@ async def list_routes(
     radius: Annotated[int | None, Query(ge=1, le=100_000, description="meters")] = None,
     duration_min: Annotated[int | None, Query(ge=0, description="seconds")] = None,
     duration_max: Annotated[int | None, Query(ge=0, description="seconds")] = None,
+    city: Annotated[str | None, Query(max_length=120)] = None,
+    search: Annotated[str | None, Query(max_length=120)] = None,
     tags: Annotated[list[str] | None, Query(max_length=10, description="tag names")] = None,
     tags_match: Literal["any", "all"] = "any",
     sort: RouteSort = RouteSort.POPULAR,
@@ -107,6 +146,8 @@ async def list_routes(
         radius=radius,
         duration_min=duration_min,
         duration_max=duration_max,
+        city=city,
+        search=search,
         tags=tags,
         tags_match=tags_match,
         sort=sort,
@@ -122,11 +163,14 @@ async def get_route(
     request: Request,
     background: BackgroundTasks,
     session: SessionDep,
-    redis: RedisDep,
+    redis: CacheDep,
     settings: SettingsDep,
     viewer: OptionalUser,
+    lat: Annotated[float | None, Query(ge=-90, le=90)] = None,
+    lng: Annotated[float | None, Query(ge=-180, le=180)] = None,
 ):
-    route = await svc.get_route_detail(session, route_id, viewer)
+    origin = (lat, lng) if lat is not None and lng is not None else None
+    route = await svc.get_route_detail(session, route_id, viewer, origin=origin)
     if route is None:
         raise _not_found()
     if route["is_public"] and not route["is_hidden"]:
@@ -155,8 +199,9 @@ async def update_route(
     payload: RouteUpdate,
     user: CurrentUser,
     session: SessionDep,
-    redis: RedisDep,
-    osrm: OsrmDep,
+    redis: CacheDep,
+    router_client: RouterDep,
+    external: ExternalDep,
     settings: SettingsDep,
 ):
     route = await svc.get_route_orm(session, route_id)
@@ -165,19 +210,23 @@ async def update_route(
         await svc.resolve_tag_ids(session, payload.tag_ids) if payload.tag_ids is not None else None
     )
     built = None
+    city = None
     if payload.waypoints is not None:
         built = await svc.build_route(
             redis=redis,
-            osrm=osrm,
+            router=router_client,
             settings=settings,
             points=[(w.lat, w.lng) for w in payload.waypoints],
         )
-    await svc.update_route(session, redis, route, payload, built=built, tag_ids=tag_ids)
+        city = await _city_for(external, payload.waypoints[0].lat, payload.waypoints[0].lng)
+    await svc.update_route(
+        session, redis, route, payload, built=built, tag_ids=tag_ids, city=city
+    )
     return await svc.get_route_detail(session, route_id, user)
 
 
 @router.delete("/{route_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_route(route_id: int, user: CurrentUser, session: SessionDep, redis: RedisDep):
+async def delete_route(route_id: int, user: CurrentUser, session: SessionDep, redis: CacheDep):
     route = await svc.get_route_orm(session, route_id)
     _ensure_can_modify(route, user)
     await svc.delete_route(session, redis, route)
@@ -185,10 +234,10 @@ async def delete_route(route_id: int, user: CurrentUser, session: SessionDep, re
 
 
 @router.post("/{route_id}/like", response_model=LikeState)
-async def like(route_id: int, user: CurrentUser, session: SessionDep, redis: RedisDep):
+async def like(route_id: int, user: CurrentUser, session: SessionDep, redis: CacheDep):
     return await svc.like_route(session, redis, user, route_id)
 
 
 @router.delete("/{route_id}/like", response_model=LikeState)
-async def unlike(route_id: int, user: CurrentUser, session: SessionDep, redis: RedisDep):
+async def unlike(route_id: int, user: CurrentUser, session: SessionDep, redis: CacheDep):
     return await svc.unlike_route(session, redis, user, route_id)

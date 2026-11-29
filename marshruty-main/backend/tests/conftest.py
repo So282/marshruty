@@ -1,128 +1,119 @@
+"""Test configuration.
+
+The suite is fully offline and infrastructure-free:
+
+* SQLite (``sqlite+aiosqlite``) is created per application via
+  :func:`app.db.session.ensure_schema` (the lifespan does it automatically);
+* ``REDIS_URL=memory://`` selects :class:`app.core.kv.MemoryKV`;
+* the routing engine and the external OSM providers are replaced with the
+  deterministic fakes from :mod:`tests.helpers`.
+"""
+
+import itertools
 import os
-import subprocess
-import sys
+import shutil
 import tempfile
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
-# --- environment must be prepared BEFORE the application is imported -------------------------
-os.environ.setdefault(
-    "DATABASE_URL", "postgresql+asyncpg://trailmaps:trailmaps@localhost:5432/trailmaps_test"
-)
-os.environ.setdefault("REDIS_URL", "redis://localhost:6379/15")
+# --- environment must be prepared BEFORE the application is imported ---------
+_SESSION_TMP = Path(tempfile.mkdtemp(prefix="marshruty-tests-"))
+
 os.environ.update(
     {
         "ENVIRONMENT": "test",
         "CONFIGURE_LOGGING": "false",
+        "DATABASE_URL": f"sqlite+aiosqlite:///{(_SESSION_TMP / 'default.db').as_posix()}",
+        "REDIS_URL": "memory://",
         "JWT_SECRET": "test-secret-test-secret-test-secret-0123456789",
         "BCRYPT_ROUNDS": "4",
-        "DB_USE_NULL_POOL": "true",
+        # no background workers / caches unless a test opts in
         "VIEWS_FLUSH_INTERVAL_SECONDS": "0",
         "LIST_CACHE_TTL_SECONDS": "0",
-        "UPLOAD_DIR": tempfile.mkdtemp(prefix="trailmaps-uploads-"),
+        "ROUTE_CACHE_TTL_SECONDS": "3600",
+        "UPLOAD_DIR": str(_SESSION_TMP / "uploads"),
+        # generous defaults: individual tests opt into tighter limits
         "RATE_LIMIT_GLOBAL_PER_MINUTE": "10000",
         "RATE_LIMIT_AUTH_PER_MINUTE": "10000",
         "RATE_LIMIT_EXPENSIVE_PER_MINUTE": "10000",
+        # never touch the real Nominatim/Overpass even if a stub is forgotten
+        "EXTERNAL_SERVICES_ENABLED": "false",
     }
 )
 
 import httpx  # noqa: E402
 import pytest  # noqa: E402
 import pytest_asyncio  # noqa: E402
-from redis.asyncio import Redis  # noqa: E402
-from sqlalchemy import text  # noqa: E402
-from sqlalchemy.ext.asyncio import create_async_engine  # noqa: E402
-from sqlalchemy.pool import NullPool  # noqa: E402
 
 from app.core.config import Settings, get_settings  # noqa: E402
 from app.main import create_app  # noqa: E402
-from tests.helpers import Actor, FakeOSRM, make_actor  # noqa: E402
+from tests.helpers import Actor, FakeExternal, FakeRouter, make_actor  # noqa: E402
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 
 
-def assert_test_database(database_url: str) -> None:
-    db_name = urlparse(database_url).path.lstrip("/")
-    if "test" not in db_name:
-        raise pytest.UsageError(
-            f"Refusing to run: database '{db_name}' does not look like a test database "
-            "(tests TRUNCATE all tables)."
-        )
+@pytest.fixture
+def case_dir() -> Iterator[Path]:
+    """Per-test scratch directory (avoids pytest's shared ``tmp_path`` root)."""
+    path = Path(tempfile.mkdtemp(prefix="marshruty-case-"))
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
 
 
-def pytest_sessionstart(session: pytest.Session) -> None:
-    assert_test_database(get_settings().database_url)
-
-
-@pytest.fixture(scope="session")
-def migrated_database() -> None:
-    """Apply Alembic migrations once per session (this also tests the migrations)."""
-    result = subprocess.run(
-        [sys.executable, "-m", "alembic", "upgrade", "head"],
-        cwd=BACKEND_DIR,
-        capture_output=True,
-        text=True,
-        env=os.environ.copy(),
+@pytest.fixture
+def settings(case_dir: Path) -> Settings:
+    """Base settings for one test; the database is overridden per application."""
+    return get_settings().model_copy(
+        update={"upload_dir": str(case_dir / "uploads")},
     )
-    if result.returncode != 0:
-        raise RuntimeError(f"alembic upgrade failed:\n{result.stdout}\n{result.stderr}")
-
-
-async def reset_state(settings: Settings) -> None:
-    assert_test_database(settings.database_url)
-    engine = create_async_engine(settings.database_url, poolclass=NullPool)
-    async with engine.begin() as conn:
-        await conn.execute(
-            text(
-                "TRUNCATE TABLE route_views, likes, complaints, route_tags, routes, tags, users "
-                "RESTART IDENTITY CASCADE"
-            )
-        )
-    await engine.dispose()
-    redis = Redis.from_url(settings.redis_url)
-    await redis.flushdb()
-    await redis.aclose()
 
 
 @pytest.fixture
-def settings(tmp_path: Path) -> Settings:
-    return get_settings().model_copy(update={"upload_dir": str(tmp_path / "uploads")})
+def fake_router() -> FakeRouter:
+    return FakeRouter()
 
 
 @pytest.fixture
-def fake_osrm() -> FakeOSRM:
-    return FakeOSRM()
+def fake_external() -> FakeExternal:
+    return FakeExternal()
+
+
+def sqlite_url(case_dir: Path, index: int) -> str:
+    return f"sqlite+aiosqlite:///{(case_dir / f'app{index}.db').as_posix()}"
 
 
 @pytest_asyncio.fixture
 async def app_factory(
-    settings: Settings, fake_osrm: FakeOSRM, migrated_database: None
+    settings: Settings, fake_router: FakeRouter, fake_external: FakeExternal, case_dir: Path
 ) -> AsyncIterator[Callable[..., Any]]:
-    """Build an app with a live lifespan (DB engine, Redis, ...) and a fake OSRM backend."""
-    stack = AsyncExitStack()
+    """Build an app with a live lifespan and deterministic routing/geo fakes.
 
-    async def factory(**overrides: Any):
-        app_settings = settings.model_copy(update=overrides)
-        await reset_state(app_settings)
+    Every call gets a private SQLite database, so tests never share state.
+    """
+    stack = AsyncExitStack()
+    counter = itertools.count()
+
+    async def factory(**overrides: Any) -> Any:
+        database_url = overrides.pop("database_url", None) or sqlite_url(case_dir, next(counter))
+        app_settings = settings.model_copy(update={"database_url": database_url, **overrides})
         application = create_app(app_settings)
         await stack.enter_async_context(application.router.lifespan_context(application))
-        application.state.osrm = fake_osrm.make_client(
-            app_settings.osrm_url, app_settings.osrm_profile
-        )
+        application.state.router = fake_router
+        application.state.external = fake_external
         return application
 
     try:
         yield factory
     finally:
         await stack.aclose()
-        await fake_osrm.aclose()
 
 
 @pytest_asyncio.fixture
-async def app(app_factory):
+async def app(app_factory) -> Any:
     return await app_factory()
 
 
