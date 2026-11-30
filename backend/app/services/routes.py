@@ -43,6 +43,7 @@ from app.db.models import Like, Review, Role, Route, RouteTag, Tag, User
 from app.schemas.common import make_page
 from app.schemas.routes import RouteCreate, RouteSort, RouteUpdate
 from app.services.routing import BuiltLeg, RoutingClient, RoutingError, RoutingUnavailable
+from app.services.story import route_story
 
 logger = logging.getLogger(__name__)
 
@@ -211,6 +212,10 @@ def _row_to_dict(
         "tags": [],
         "is_liked": False,
         "distance_from_user": None,
+        "summary": "",
+        "why": "",
+        "pros": [],
+        "cons": [],
     }
     if "waypoints" in m:
         item["waypoints"] = m["waypoints"]
@@ -251,6 +256,23 @@ async def _attach_likes(session: AsyncSession, items: list[dict[str, Any]], user
         item["is_liked"] = item["id"] in liked_ids
 
 
+def attach_story(item: dict[str, Any]) -> None:
+    """Add the generated description/recommendation (needs tags attached first)."""
+    item.update(
+        route_story(
+            description=item.get("description", ""),
+            city=item.get("city", ""),
+            tags=[tag["name"] for tag in item.get("tags", [])],
+            distance=int(item.get("distance") or 0),
+            duration=int(item.get("duration") or 0),
+            rating=float(item.get("rating_avg") or 0),
+            reviews=int(item.get("reviews_count") or 0),
+            likes=int(item.get("likes_count") or 0),
+            views=int(item.get("views_count") or 0),
+        )
+    )
+
+
 def _jsonable(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     out = []
     for item in items:
@@ -280,6 +302,7 @@ async def get_route_detail(
         return None
     item = _row_to_dict(row, simplify_tolerance=None, origin=origin)
     await _attach_tags(session, [item])
+    attach_story(item)
     if viewer is not None:
         await _attach_likes(session, [item], viewer.id)
     return item
@@ -342,6 +365,8 @@ async def _page_query(
         _row_to_dict(r, simplify_tolerance=simplify_tolerance, origin=origin) for r in result.all()
     ]
     await _attach_tags(session, items)
+    for item in items:
+        attach_story(item)
     return items, int(total or 0)
 
 

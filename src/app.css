@@ -2021,3 +2021,192 @@
     font-size: 23px;
   }
 }
+
+/* =========================================================================
+   Route and place stories: summary, recommendation, pros & cons
+   ========================================================================= */
+
+.card-story {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 0;
+  margin: 8px 0 0;
+  list-style: none;
+}
+
+.card-story li {
+  position: relative;
+  padding-left: 16px;
+  color: var(--ink-2);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.card-story li::before {
+  position: absolute;
+  left: 0;
+  top: 0;
+  font-family: "JetBrains Mono", monospace;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.card-story li.is-pro::before {
+  color: var(--pine);
+  content: "+";
+}
+
+.card-story li.is-con::before {
+  color: var(--terra);
+  content: "−";
+}
+
+.story-block {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 12px 14px;
+  margin-top: 12px;
+  background: var(--paper-2);
+  border-left: 2px solid var(--gold);
+}
+
+.story-block p {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.detail-caption {
+  color: var(--ink-3);
+  font-family: "JetBrains Mono", monospace;
+  font-size: 8px;
+  font-weight: 500;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+}
+
+.pros-cons {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14px;
+  margin-top: 14px;
+}
+
+.pros-cons--place {
+  grid-template-columns: 1fr;
+  gap: 12px;
+}
+
+.pros-cons__col {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.pros-cons__list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+
+.pros-cons__list li {
+  position: relative;
+  padding-left: 16px;
+  color: var(--ink-2);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.pros-cons__list li::before {
+  position: absolute;
+  left: 0;
+  top: 0;
+  font-family: "JetBrains Mono", monospace;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.pros-cons__list.is-pro li::before {
+  color: var(--pine);
+  content: "+";
+}
+
+.pros-cons__list.is-con li::before {
+  color: var(--terra);
+  content: "−";
+}
+
+.suggestion-card__summary {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.suggestion-card__why {
+  margin: 0;
+  color: var(--ink-3);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.place-panel__price {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 0 0;
+  color: var(--ink-2);
+  font-size: 12px;
+}
+
+.place-panel__price strong {
+  font-family: "Fraunces", serif;
+  font-size: 15px;
+  font-weight: 500;
+}
+
+.place-panel__summary,
+.place-panel__why {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.place-panel__why {
+  padding: 10px 12px;
+  background: var(--paper-2);
+  border-left: 2px solid var(--gold);
+  font-size: 12px;
+}
+
+@media (max-width: 760px) {
+  .pros-cons {
+    grid-template-columns: 1fr;
+  }
+
+  .place-panel__headline h3 {
+    font-size: 23px;
+  }
+}
+
+/* On desktop the map screen fits the viewport, so map overlays stay visible
+   and the notes column scrolls on its own (like map apps). */
+@media (min-width: 761px) {
+  .map-screen:not(.map-screen--workspace) {
+    height: 100vh;
+    overflow: hidden;
+  }
+
+  .map-screen:not(.map-screen--workspace) .journal-notes {
+    min-height: 0;
+    overflow-y: auto;
+  }
+}

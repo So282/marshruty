@@ -49,6 +49,10 @@ export type Route = {
   updated_at: string;
   is_liked: boolean;
   distance_from_user: number | null;
+  summary: string;
+  why: string;
+  pros: string[];
+  cons: string[];
 };
 
 export type RouteDetail = Route & { waypoints: Waypoint[] };
@@ -100,6 +104,10 @@ export type SuggestResponse = {
   city: string;
   fallback: boolean;
   message: string;
+  summary: string;
+  why: string;
+  pros: string[];
+  cons: string[];
 };
 
 export type GeoPlace = {
@@ -121,6 +129,12 @@ export type Place = {
   city: string;
   rating_avg: number;
   reviews_count: number;
+  summary: string;
+  why: string;
+  pros: string[];
+  cons: string[];
+  price_level: number | null;
+  price_hint: string;
 };
 
 export type PlaceDetail = Place & { external_id: string; source: string };

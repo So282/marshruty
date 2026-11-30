@@ -96,6 +96,10 @@ class RouteOut(BaseModel):
     updated_at: datetime
     is_liked: bool = False
     distance_from_user: int | None = None
+    summary: str = ""
+    why: str = ""
+    pros: list[str] = Field(default_factory=list)
+    cons: list[str] = Field(default_factory=list)
 
 
 class WaypointOut(BaseModel):
@@ -156,3 +160,7 @@ class SuggestResponse(BaseModel):
     city: str = ""
     fallback: bool = False
     message: str = ""
+    summary: str = ""
+    why: str = ""
+    pros: list[str] = Field(default_factory=list)
+    cons: list[str] = Field(default_factory=list)

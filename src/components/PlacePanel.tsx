@@ -133,7 +133,35 @@ export function PlacePanel({
             <h3>{place.name}</h3>
             {place.address && <p className="place-panel__address">{place.address}</p>}
             {place.city && <small className="place-panel__city">{place.city}</small>}
+            {place.price_hint && (
+              <p className="place-panel__price">
+                <Icon name="coffee" size={13} /> Средний чек: <strong>{place.price_hint}</strong>
+              </p>
+            )}
           </div>
+
+          {place.summary && <p className="place-panel__summary">{place.summary}</p>}
+          {place.why && <p className="place-panel__why">{place.why}</p>}
+          {(place.pros.length > 0 || place.cons.length > 0) && (
+            <div className="pros-cons pros-cons--place">
+              <div className="pros-cons__col">
+                <span className="detail-caption">Плюсы</span>
+                <ul className="pros-cons__list is-pro">
+                  {place.pros.map((item) => (
+                    <li key={item}>{item}</li>
+                  ))}
+                </ul>
+              </div>
+              <div className="pros-cons__col">
+                <span className="detail-caption">Минусы</span>
+                <ul className="pros-cons__list is-con">
+                  {place.cons.map((item) => (
+                    <li key={item}>{item}</li>
+                  ))}
+                </ul>
+              </div>
+            </div>
+          )}
 
           {summary && summary.count > 0 ? (
             <div className="place-panel__rating">

@@ -26,6 +26,12 @@ class PlaceOut(BaseModel):
     city: str = ""
     rating_avg: float = 0.0
     reviews_count: int = 0
+    summary: str = ""
+    why: str = ""
+    pros: list[str] = Field(default_factory=list)
+    cons: list[str] = Field(default_factory=list)
+    price_level: int | None = None
+    price_hint: str = ""
 
 
 class PlaceDetail(PlaceOut):

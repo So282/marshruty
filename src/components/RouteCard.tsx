@@ -37,7 +37,17 @@ export function RouteCard({
         <h2>
           <button onClick={onOpen} type="button">{route.name}</button>
         </h2>
-        <p>{route.description || "Маршрут для прогулки по городу."}</p>
+        <p>{route.summary || route.description || "Маршрут для прогулки по городу."}</p>
+        {(route.pros.length > 0 || route.cons.length > 0) && (
+          <ul className="card-story">
+            {route.pros.slice(0, 2).map((item) => (
+              <li className="is-pro" key={item}>{item}</li>
+            ))}
+            {route.cons.slice(0, 1).map((item) => (
+              <li className="is-con" key={item}>{item}</li>
+            ))}
+          </ul>
+        )}
         <div className="route-meta">
           <span><Icon name="walk" size={14} />{formatDistance(route.distance)}</span>
           <span><Icon name="clock" size={14} />{formatDuration(route.duration)}</span>

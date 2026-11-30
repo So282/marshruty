@@ -21,6 +21,7 @@ from app.db.models import Place
 from app.services import routes as routes_service
 from app.services.external import CATEGORY_LABELS, POI, ExternalServices
 from app.services.routing import BuiltLeg, RoutingClient, RoutingError
+from app.services.story import place_story, route_story
 
 logger = logging.getLogger(__name__)
 
@@ -310,6 +311,16 @@ def _scenic_first(chosen: list[Place]) -> list[Place]:
 def serialize_place(place: Place) -> dict:
     count = int(place.rating_count or 0)
     total = int(place.rating_sum or 0)
+    rating = round(total / count, 2) if count else 0.0
+    story = place_story(
+        name=place.name,
+        category=place.category,
+        category_label=CATEGORY_LABELS.get(place.category, place.category),
+        city=place.city,
+        address=place.address,
+        rating=rating,
+        reviews=count,
+    )
     return {
         "id": place.id,
         "name": place.name,
@@ -319,8 +330,9 @@ def serialize_place(place: Place) -> dict:
         "lng": place.lng,
         "address": place.address,
         "city": place.city,
-        "rating_avg": round(total / count, 2) if count else 0.0,
+        "rating_avg": rating,
         "reviews_count": count,
+        **story,
     }
 
 
@@ -404,30 +416,50 @@ async def suggest_route(
         notes.append("Рядом не нашлось кафе — маршрут пока только для прогулки.")
     if stops and not has_scenic:
         notes.append("Вокруг в основном кафе — попробуйте другой район или больший радиус.")
+    stops_payload = [
+        {
+            "name": place.name,
+            "category": place.category,
+            "category_label": CATEGORY_LABELS.get(place.category, place.category),
+            "lat": place.lat,
+            "lng": place.lng,
+            "address": place.address,
+            "order": index + 1,
+            "place_id": place.id,
+            "rating_avg": (
+                round(int(place.rating_sum) / int(place.rating_count), 2)
+                if place.rating_count
+                else 0.0
+            ),
+            "reviews_count": int(place.rating_count or 0),
+        }
+        for index, place in enumerate(stops)
+    ]
+    mood_phrases = {
+        "calm": "спокойная прогулка",
+        "explore": "познавательная прогулка",
+        "food": "гастрономическая прогулка",
+        "nature": "прогулка на природе",
+    }
+    story = route_story(
+        city=city,
+        distance=built.distance_m,
+        duration=built.duration_s,
+        stops=stops_payload,
+        fallback=built.fallback,
+        review_hint=False,
+    )
+    if stops_payload:
+        intro = f"Маршрут на {duration_min} минут — {mood_phrases.get(mood, 'прогулка')}."
+        story["why"] = f"{intro} {story.get('why', '')}".strip()
+        story["pros"] = ["Маршрут собран по вашим параметрам — без ручной сборки.", *story["pros"]][:5]
     return {
         "geometry": {"type": "LineString", "coordinates": [list(c) for c in built.coordinates]},
         "distance": built.distance_m,
         "duration": built.duration_s,
-        "stops": [
-            {
-                "name": place.name,
-                "category": place.category,
-                "category_label": CATEGORY_LABELS.get(place.category, place.category),
-                "lat": place.lat,
-                "lng": place.lng,
-                "address": place.address,
-                "order": index + 1,
-                "place_id": place.id,
-                "rating_avg": (
-                    round(int(place.rating_sum) / int(place.rating_count), 2)
-                    if place.rating_count
-                    else 0.0
-                ),
-                "reviews_count": int(place.rating_count or 0),
-            }
-            for index, place in enumerate(stops)
-        ],
+        "stops": stops_payload,
         "city": city,
         "fallback": built.fallback,
         "message": " ".join(notes),
+        **story,
     }

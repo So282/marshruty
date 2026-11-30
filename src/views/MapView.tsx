@@ -384,6 +384,20 @@ export function MapView({
               <strong>
                 {formatDistance(suggestion.distance)} · {formatDuration(suggestion.duration)}
               </strong>
+              {suggestion.summary && (
+                <p className="suggestion-card__summary">{suggestion.summary}</p>
+              )}
+              {suggestion.why && <p className="suggestion-card__why">{suggestion.why}</p>}
+              {(suggestion.pros.length > 0 || suggestion.cons.length > 0) && (
+                <ul className="card-story">
+                  {suggestion.pros.slice(0, 3).map((item) => (
+                    <li className="is-pro" key={item}>{item}</li>
+                  ))}
+                  {suggestion.cons.slice(0, 2).map((item) => (
+                    <li className="is-con" key={item}>{item}</li>
+                  ))}
+                </ul>
+              )}
               <ol className="suggestion-card__list">
                 {suggestion.stops.map((stop, index) => (
                   <li key={`${stop.order}-${stop.name}`}>

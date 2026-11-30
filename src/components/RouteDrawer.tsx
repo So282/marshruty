@@ -153,7 +153,33 @@ export function RouteDrawer({
             <div className="route-drawer__headline">
               <span className="route-city"><Icon name="locate" size={11} />{route.city || "Россия"}</span>
               <h2>{route.name}</h2>
-              <p>{route.description}</p>
+              <p>{route.summary || route.description}</p>
+              {route.why && (
+                <div className="story-block">
+                  <span className="detail-caption">Почему советуем</span>
+                  <p>{route.why}</p>
+                </div>
+              )}
+              {(route.pros.length > 0 || route.cons.length > 0) && (
+                <div className="pros-cons">
+                  <div className="pros-cons__col">
+                    <span className="detail-caption">Плюсы</span>
+                    <ul className="pros-cons__list is-pro">
+                      {route.pros.map((item) => (
+                        <li key={item}>{item}</li>
+                      ))}
+                    </ul>
+                  </div>
+                  <div className="pros-cons__col">
+                    <span className="detail-caption">Минусы</span>
+                    <ul className="pros-cons__list is-con">
+                      {route.cons.map((item) => (
+                        <li key={item}>{item}</li>
+                      ))}
+                    </ul>
+                  </div>
+                </div>
+              )}
               <div className="route-drawer__facts">
                 <span><strong>{formatDistance(route.distance)}</strong><small>длина</small></span>
                 <span><strong>{formatDuration(route.duration)}</strong><small>в пути</small></span>

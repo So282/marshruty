@@ -51,8 +51,16 @@ async def test_places_returns_weighted_categories(client):
         "city",
         "rating_avg",
         "reviews_count",
+        "summary",
+        "why",
+        "pros",
+        "cons",
+        "price_level",
+        "price_hint",
     }
     assert item["rating_avg"] == 0.0 and item["reviews_count"] == 0
+    assert item["summary"] and item["why"]
+    assert isinstance(item["pros"], list) and isinstance(item["cons"], list)
     assert item["category_label"] and item["category_label"] != item["category"]
 
     food = await client.get(
